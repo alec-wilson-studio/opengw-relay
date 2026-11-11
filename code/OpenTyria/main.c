@@ -29,17 +29,20 @@ int main(int argc, char **argv)
     mbedtls_mpi_init(&prime_modulus);
     mbedtls_mpi_init(&server_private);
 
-    const char *prime_modulus_ascii = "11369030006184639557951841839086711170523356038756186113745357553615433746914467378379225197818567184257516325746258410038643664166668140728650714232881773";
+    const char *prime_modulus_ascii = "12548770858977276868593127523013925253234082254150222997258247332794722265542219924460671706778938624433218352274658845047845429417349069010354160203781543";
     if ((ret = mbedtls_mpi_read_string(&prime_modulus, 10, prime_modulus_ascii)) != 0) {
         log_error("failed to read the prime modulus '%s'", prime_modulus_ascii);
         return 1;
     }
 
-    const char *server_private_ascii = "4955013838800442477563322845022960998436564559618750588243916809877035796638982560199828129813551335307191644041932374697066251319749593910087044611412991";
+    const char *server_private_ascii = "6868859218982256745492383508392772992672374101579678465164168280274174668976801586245325545392730315871497329009676963657660756006061935803898314854790265";
     if ((ret = mbedtls_mpi_read_string(&server_private, 10, server_private_ascii)) != 0) {
         log_error("failed to read the server private '%s'", server_private_ascii);
         return 1;
     }
+
+    GameSrv_LoadPlayerCommandsBesideBinary(argc > 0 ? argv[0] : NULL);
+    GameSrv_RelayLogicStart(); // milestone: the logic wire listens from the start, not from the first Play
 
     AuthSrv server;
     if (AuthSrv_Setup(&server) != 0) {

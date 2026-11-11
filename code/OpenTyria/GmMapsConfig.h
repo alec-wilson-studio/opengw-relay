@@ -5,6 +5,7 @@
 typedef struct GmMapConfig {
     MapId     map_id;
     uint32_t  map_file_id;
+    bool      town;
     uint32_t  n_spawnpoints;
     GmPos     spawnpoints[GM_MAP_CONFIG_MAX_SPAWNPOINTS];
 } GmMapConfig;

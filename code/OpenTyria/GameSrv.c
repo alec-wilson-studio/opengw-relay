@@ -714,8 +714,7 @@ void GameSrv_SendInstanceLoadInfo(GameSrv *srv, GameConnection *conn, GmPlayer *
     GameSrv_InstanceInfo *msg = &buffer->instance_info;
     msg->agent = player->agent_id;
     msg->map_id = srv->district.map_id;
-    msg->is_explorable = 1; // what to put here?
-                            // This control if we can drop item on the ground or not. (maybe more)
+    msg->is_explorable = !srv->map_static_config->town; // This control if we can drop item on the ground or not. (maybe more)
     msg->district = srv->district.district_number;
     msg->language = DistrictLanguage_ToInt(srv->district.language);
     msg->is_observer = 0;
@@ -982,30 +981,95 @@ void GameSrv_ProcessGameEvent(GameSrv *srv, Event event)
     }
 }
 
-GmPos GameSrv_PickSpawn(GameSrv *srv)
+// rev: where the logic's portal row lands a player on its next load; 0, 0 is the map row's spawn. milestone: one per character (char_id), not per player id: a
+// transfer removes the players and the next join may hand the ids out in another order. Taken once, by the load's spawn. Beside RelayNote for that reason.
+// milestone: set in the instance that LOADS the player (HandleTransferConnection), from the transfer's own messages; the old instance's copy was never read
+// (a new map is a new GameSrv), so every Onward spawned at the snap of (0, 0).
+static void relay_arrival_set(GameSrv *srv, const GmUuid *char_id, Vec2f pos)
+{
+    size_t free_i = ARRAY_SIZE(srv->relay.arrival);
+    for (size_t i = 0; i < ARRAY_SIZE(srv->relay.arrival); ++i) {
+        if (!memcmp(&srv->relay.arrival[i].char_id, char_id, sizeof(*char_id))) { srv->relay.arrival[i].pos = pos; return; }
+        if (free_i == ARRAY_SIZE(srv->relay.arrival) && srv->relay.arrival[i].pos.x == 0.f && srv->relay.arrival[i].pos.y == 0.f) free_i = i;
+    }
+    if (free_i < ARRAY_SIZE(srv->relay.arrival)) srv->relay.arrival[free_i].char_id = *char_id, srv->relay.arrival[free_i].pos = pos;
+}
+static bool relay_arrival_take(GameSrv *srv, const GmUuid *char_id, Vec2f *pos)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(srv->relay.arrival); ++i) {
+        if (memcmp(&srv->relay.arrival[i].char_id, char_id, sizeof(*char_id)) || (srv->relay.arrival[i].pos.x == 0.f && srv->relay.arrival[i].pos.y == 0.f)) continue;
+        *pos = srv->relay.arrival[i].pos;
+        srv->relay.arrival[i].pos = (Vec2f) {0};
+        return true;
+    }
+    return false;
+}
+// protocol notes: a load tells the client the player's max health, max energy (0x9F 42, 41) and morale (0x9C, 0xE9), and they are
+// the engine's: the last the logic sent for the player, or its agent-0 note sent before any client. 0: none yet. A transfer keeps them.
+// (srv->relay.note[].own) relay_own's notes by OT player id: health, energy, morale. Slot 0 is the default: every load before the logic names its player
+static uint32_t relay_own_of(GameSrv *srv, uint32_t player_id, int i) { uint32_t v = player_id < 0x100 ? srv->relay.note[player_id].own[i] : 0; return v != 0 ? v : srv->relay.note[0].own[i]; }
+// Live: a load's one 0xE9 carries the real xp, level and skill points; the client keeps its bar when the new record equals what it shows, and OT's DB values (0) would reset it. The engine's 0xE9 before its 0x90 (to 0): the default for every load.
+// The notes before a player's 0x90, one slot per OT player id like srv->relay.note[].own, slot 0 the default every load without its own note takes (what the bridge sends, to 0).
+// xp: the 0xE9 record (real xp, level and skill points; OT's DB values (0) would reset the client's bar). level, attr: 0x9F 36 [agent, level] and 0x37 [agent, unused, used points]
+// (OT's DB says level 1 and 0 points). loaded: the player's load ran, so a later 0xE9 to it is the client's, not a note. A slot is cleared when its player leaves.
+static const uint32_t *relay_xp_of(GameSrv *srv, uint32_t id) { return id < 0x100 && srv->relay.note[id].xp_ok ? srv->relay.note[id].xp : srv->relay.note[0].xp_ok ? srv->relay.note[0].xp : NULL; }
+static const uint32_t *relay_attr_of(GameSrv *srv, uint32_t id) { return id < 0x100 && srv->relay.note[id].attr_ok ? srv->relay.note[id].attr : srv->relay.note[0].attr_ok ? srv->relay.note[0].attr : NULL; }
+static uint32_t relay_level_of(GameSrv *srv, uint32_t id, uint32_t db) { return id < 0x100 && srv->relay.note[id].level_ok ? srv->relay.note[id].level : srv->relay.note[0].level_ok ? srv->relay.note[0].level : db; } // the agent's level (property 36): the engine's once noted, else the DB's
+static uint32_t relay_drive_of(GameSrv *srv, uint32_t id) { return id < 0x100 && srv->relay.note[id].drive_ok ? srv->relay.note[id].drive : srv->relay.note[0].drive; } // a player whose own batch said no drive (drive_ok, 0) has none; one with no batch yet takes the default's
+// spec: in the map, this player's client controls another body (its drive names another agent): its moves are that body's, so they do not move the player's own agent, which the logic walks (0x29)
+static bool relay_drives_other(GameSrv *srv, uint32_t id, uint32_t own) { uint32_t d = id < 0x100 && srv->relay.note[id].playing ? relay_drive_of(srv, id) : 0; return d != 0 && d != own; }
+static void relay_refresh_level(GameSrv *srv, GmAgent *agent, GmPlayer *player) { agent->level = relay_level_of(srv, player->player_id, player->character.level); } // milestone r7: CreatePlayerAgent runs at the transfer, before the stage's notes; the load's 0x9F 36 reads this
+// (srv->relay.note[].regen) the float bits of the energy regen (0xA2 43), by OT player id, slot 0 the default; 0 = none noted yet
+static uint32_t relay_regen_of(GameSrv *srv, uint32_t player_id) { uint32_t v = player_id < 0x100 ? srv->relay.note[player_id].regen : 0; return v != 0 ? v : srv->relay.note[0].regen; }
+// milestone: a leaving player's relay notes go with it (RemovePlayer): the store's slot, and its health, energy, morale and regen. A stale morale passes the next load's hold
+// gate (relay_own_of(srv, id, 2) != 0), and an id handed to another player would load the first one's health and energy. Slot 0, the default, stays.
+static void relay_clear_player(GameSrv *srv, uint32_t id)
+{
+    if (id == 0 || id >= ARRAY_SIZE(srv->relay.note)) return;
+    memset(&srv->relay.note[id], 0, sizeof(srv->relay.note[0]));
+}
+void GameSrv_ForwardHello(GameSrv *srv, uint16_t player_id);
+static void relay_send_own(GameSrv *srv, GameConnection *conn, GmAgent *agent); // RelayCheck.c
+static void relay_send_body(GameSrv *srv, GameConnection *conn, GmAgent *agent);
+static bool relay_hold_load(GameSrv *srv, uint64_t now, uint16_t player_id); // RelayCheck.c: a load waits for the logic's notes
+// (srv->relay.note[].tail_since) a load whose tail (0x22, party, LOAD_FINISH) waits for the driven agent's 0x20: since when, by player id
+static void relay_load_tail(GameSrv *srv, GameConnection *conn, GmPlayer *player, uint32_t controlled);
+static void relay_tail_release(GameSrv *srv, uint32_t spawned, bool late);
+
+GmPos GameSrv_PickSpawn(GameSrv *srv, GmPlayer *player)
 {
     assert(srv->map_static_config);
     GmPos result = {0};
     if (srv->map_static_config->n_spawnpoints != 0) {
         result = srv->map_static_config->spawnpoints[0];
     }
-    return result;
+    Vec2f arrival;
+    if (relay_arrival_take(srv, &player->char_id, &arrival)) {
+        result.v2 = arrival;
+    } else if (srv->map_static_config->n_spawnpoints == 0) {
+        log_warn("milestone spawn: map %u has no spawnpoint and no arrival: (0, 0), snapped to its pathing", (unsigned) srv->map_static_config->map_id);
+    }
+    // milestone: one spawn path. A transfer's arrival and the map's own spawnpoint both go onto the pathing, so a bad row never walls a player
+    // (the city's old spawnpoint stood in no trapezoid; a point already on the pathing is kept as it is).
+    return PathNearest(&srv->map_context.path, result);
 }
 
 void GameSrv_CreatePlayerAgent(GameSrv *srv, GmPlayer *player)
 {
     GmAgent *agent = GameSrv_CreateAgent(srv);
-    agent->position    = GameSrv_PickSpawn(srv);
+    agent->position    = GameSrv_PickSpawn(srv, player);
     agent->direction.x = 1.f;
     agent->direction.y = 0.f;
     agent->model_id = CHAR_CLASS_PLAYER_BASE | player->player_id;
     agent->agent_type = AgentType_Living;
     agent->speed_base = 288.f;
-    agent->health_max = 400;
-    agent->energy_max = 25;
+    agent->health_max = relay_own_of(srv, player->player_id, 0); // the engine's (relay_own): no constant
+    agent->energy_max = relay_own_of(srv, player->player_id, 1);
     agent->player_team_token = player->player_team_token;
+    agent->level = relay_level_of(srv, player->player_id, player->character.level); // milestone r6: the engine's (relay_own); the DB's is 1 // the party frame reads it, as agent property 36
 
     player->agent_id = agent->agent_id;
+    log_info("rev player agent %u team 0x%X", agent->agent_id, agent->player_team_token); // rev run-w: the logic stub reads its target here
 }
 
 void GameSrv_CreatePlayerParty(GameSrv *srv, GmPlayer *player)
@@ -1228,6 +1292,7 @@ void GameSrvCtrl_HandleTransferConnection(GameSrv *srv, CtrlMsg_TransferConnecti
     }
 
     if (!msg->reconnection) {
+        relay_arrival_set(srv, &msg->char_id, msg->arrival); // milestone: the transfer's arrival, for this instance's spawn pick (CreatePlayerAgent)
         GmPlayer *player = GameSrv_CreatePlayer(srv, msg->token, msg->account_id, msg->char_id);
         conn.player_id = player->player_id;
 
@@ -1236,6 +1301,7 @@ void GameSrvCtrl_HandleTransferConnection(GameSrv *srv, CtrlMsg_TransferConnecti
         GameSrv_CreateDefaultBags(srv, player);
         GameSrv_CreatePlayerAgent(srv, player);
         GameSrv_CreatePlayerParty(srv, player);
+        GameSrv_ForwardHello(srv, player->player_id);
     } else {
         abort();
     }
@@ -1282,12 +1348,18 @@ void GameSrvCtrl_HandleCompletePlayerTransfer(GameSrv *srv, CtrlMsg_CompletePlay
         return;
     }
 
-    GameSrvMsg *buffer = GameSrv_BuildMsg(srv, GAME_SMSG_TRANSFER_GAME_SERVER_INFO);
+    // rev: the order retail sends: stop, transfer, current map. The client hangs up on its own (0x08) and dials when that
+    // channel is gone. Region -3 leaves its region alone (0048f4b0). Explorable is the destination's (F53).
+    GameSrvMsg *buffer = GameSrv_BuildMsg(srv, GAME_SMSG_AGENT_STOP_MOVING);
+    buffer->agent_stop_moving.agent_id = player->agent_id;
+    GameConnection_SendMessage(conn, buffer, sizeof(buffer->agent_stop_moving));
+
+    buffer = GameSrv_BuildMsg(srv, GAME_SMSG_TRANSFER_GAME_SERVER_INFO);
     GameSrv_TransferGameServerInfo *msg2 = &buffer->transfer_game_server_info;
     msg2->map_token = msg->map_token;
-    msg2->region = msg->region;
+    msg2->region = -3;
     msg2->map_id = msg->map_id;
-    msg2->is_explorable = 0;
+    msg2->is_explorable = !GetMapConfigForMapId((MapId) msg->map_id)->town;
     msg2->player_token = msg->player_token;
 
     switch (msg->address.af)
@@ -1307,9 +1379,14 @@ void GameSrvCtrl_HandleCompletePlayerTransfer(GameSrv *srv, CtrlMsg_CompletePlay
     }
 
     GameConnection_SendMessage(conn, buffer, sizeof(*msg2));
+
+    buffer = GameSrv_BuildMsg(srv, GAME_SMSG_MAP_UPDATE_CURRENT);
+    buffer->update_current_map.map_id = msg->map_id;
+    buffer->update_current_map.unk = 0;
+    GameConnection_SendMessage(conn, buffer, sizeof(buffer->update_current_map));
 }
 
-void GameSrvCtrl_StartPlayerTransfer(GameSrv *srv, GmPlayer *player)
+void GameSrvCtrl_StartPlayerTransfer(GameSrv *srv, GmPlayer *player, GmDistrict district, Vec2f arrival)
 {
     int err;
 
@@ -1317,8 +1394,8 @@ void GameSrvCtrl_StartPlayerTransfer(GameSrv *srv, GmPlayer *player)
     msg.StartPlayerTransfer.player_id = player->player_id;
     msg.StartPlayerTransfer.account_id = player->account_id;
     msg.StartPlayerTransfer.char_id = player->char_id;
-    msg.StartPlayerTransfer.district = srv->district;
-    msg.StartPlayerTransfer.district.map_type = MapType_MainTown;
+    msg.StartPlayerTransfer.district = district;
+    msg.StartPlayerTransfer.arrival = arrival;
 
     if ((err = CtrlConn_WriteMessage(&srv->ctrl_conn, &msg, sizeof(msg.StartPlayerTransfer))) != 0) {
         // @Cleanup: Figure out what to do here. Probably just kick the player.
@@ -1438,6 +1515,10 @@ int GameSrv_HandleInstanceLoadRequestPlayers(GameSrv *srv, uint32_t player_id, G
 {
     UNREFERENCED_PARAMETER(msg);
 
+    if (stbds_hmlen(srv->connections) <= 1) { // milestone: a lone player's load starts a world: the hold of a logic that died mid-pause must not outlive it (with others in, the pause is theirs and stays)
+        srv->world_frozen = false;
+    }
+
     GmPlayer *player;
     if ((player = GameSrv_GetPlayer(srv, player_id)) == NULL) {
         log_error("Unknown player");
@@ -1457,6 +1538,7 @@ int GameSrv_HandleInstanceLoadRequestPlayers(GameSrv *srv, uint32_t player_id, G
     }
 
     agent->load_time = srv->current_instance_time;
+    relay_refresh_level(srv, agent, player); // milestone r7: the notes are in once the hold let this through; the agent was made at the transfer, before them
 
     GameSrv_SendUpdatePvpUnlockedSkills(srv, conn, player);
     GameSrv_SendUnlockedPvpHeroes(srv, conn);
@@ -1465,10 +1547,11 @@ int GameSrv_HandleInstanceLoadRequestPlayers(GameSrv *srv, uint32_t player_id, G
     GameSrv_SendUnlockedMaps(srv, conn, player);
     // GAME_SMSG_VANQUISH_PROGRESS
     GameSrv_SendInstanceLoaded(srv, conn, player);
+    if (player->player_id < 0x100) srv->relay.note[player->player_id].loaded = true;
     // RecvPacket (1DBB5790): 123, 0x7B, unknown
     // RecvPacket (1DBB5790): 124, 0x7C, unknown
     GameSrv_SendSkillsAndAttributes(srv, conn, player);
-    // GameSrv_SendCartographyData
+    GameSrv_SendCartographyBegin(srv, conn); // milestone: every load (the client clears the dims at each one)
     GameSrv_SendPlayerFactions(srv, conn, player);
     // GameSrv_SendPlayerTitles
     GameSrv_SendPlayerAttributes(srv, conn, player);
@@ -1478,20 +1561,33 @@ int GameSrv_HandleInstanceLoadRequestPlayers(GameSrv *srv, uint32_t player_id, G
     // GAME_SMSG_TITLE_RANK_DISPLAY
 
     GameSrv_SendWorldAgents(srv, conn, agent);
+    relay_send_own(srv, conn, agent); // protocol notes, 3: the engine's max health, max energy and morale, after the 0xE9 and before the player's 0x20
     GameSrv_BroadcastCreateAgent(srv, agent);
-    GameSrv_SendAgentHealthEnergy(srv, conn, agent);
+    relay_send_body(srv, conn, agent); // the player's body (the logic's notes) with its 0x20, before the client draws it
     GameSrv_BroadcastAgentLevel(srv, agent);
     GameSrv_BroadcastAgentInitialEffects(srv, agent);
     GameSrv_BroadcastPlayerEquippedItems(srv, player);
     GameSrv_BroadcastUpdateAgentVisualEquipment(srv, agent, &player->bags);
     GameSrv_BroadcastAgentDisplayCape(srv, agent);
-    GameSrv_SendUpdateControlledAgent(srv, conn, agent);
+    uint32_t drive = relay_drive_of(srv, player->player_id);
+    if (drive != 0 && player->player_id < 0x100) { // milestone: the load's 0x22 waits for the driven agent's 0x20 (mid-map, spec, the logic's 0x22 {agent, 1} goes straight to the client: relay_own); the hero's 0x20 comes ~30 ms after the load would send it (rev round 2); one that came before it is waited out by the 3 s
+        srv->relay.note[player->player_id].tail_since = (uint64_t) srv->current_frame_time;
+        log_info("rev drive: load held before its 0x22 for player %u (the logic names agent %u)", player->player_id, drive);
+        return ERR_OK;
+    }
+    relay_load_tail(srv, conn, player, drive != 0 ? drive : agent->agent_id);
+    return ERR_OK;
+}
+
+// The load's last messages: the controlled agent (0x22), the party, LOAD_FINISH. The one sender: at once, or (milestone) once the driven agent's 0x20 is out.
+static void relay_load_tail(GameSrv *srv, GameConnection *conn, GmPlayer *player, uint32_t controlled)
+{
+    if (player->player_id < 0x100) srv->relay.note[player->player_id].tail_since = 0, srv->relay.note[player->player_id].playing = true;
+    GameSrv_SendUpdateControlledAgent(srv, conn, controlled);
     GameSrv_SendPlayerParty(srv, conn, player->party_id);
     GameSrv_SendUpdatePlayerParty(srv, conn, player->party_id);
-
     GameSrv_SendInstanceLoadFinish(srv, conn);
-
-    return ERR_OK;
+    if (controlled != player->agent_id) log_info("rev drive: the load's 0x22 names agent %u (player agent %u)", controlled, player->agent_id);
 }
 
 int GameSrv_HandleInstanceLoadRequestItems(GameSrv *srv, uint32_t player_id, GameSrv_RequestItems *msg)
@@ -1513,10 +1609,8 @@ int GameSrv_HandleInstanceLoadRequestItems(GameSrv *srv, uint32_t player_id, Gam
     GameSrv_SendUpdateActiveWeaponSet(srv, conn);
     GameSrv_SendInventory(srv, conn, conn->player_id);
     GameSrv_SendWeaponSlots(srv, conn);
-    GameSrv_SendGoldStorage(srv, conn);
     // GameSrv_SendQuests(conn);
     GameSrv_SendPlayerMaxFactions(srv, conn, player);
-    GameSrv_SendHardModeUnlocked(srv, conn);
     GameSrv_SendCharacterInfo(srv, conn);
     GameSrv_SendCurrentMap(srv, conn);
     GameSrv_SendReadyForMapSpawn(srv, conn);
@@ -1840,14 +1934,143 @@ int GameSrv_HandleDisconnect(GameSrv *srv, uint32_t player_id)
     return ERR_OK;
 }
 
+#include <poll.h>
+#include <fcntl.h>
+#include <netinet/tcp.h>
+#include "RelayCheck.c"
+
+#define PLAYER_CMD_ARG_MAX 48 // the engine's modules/bridge/constants.json in_extra "100" must be the same number (a longer argument is dropped there as a bad size); pinned on both sides. milestone: 48 holds /knob's longest id (36) and its value
+
+// milestone: a chat line a player types and the logic answers (GmChat.c, one list: /pause, /drive, /knob) goes to the logic in the relay's form: the chat header 0x64, the command code (u8), the argument as ascii
+// (at most PLAYER_CMD_ARG_MAX bytes; none for a command without one), then the OT player id (u16, last: it is the relay's tag). milestone's /pause is code 1, no argument, 5 B. The logic decides and answers (the pause: its 0x1E [0] / [1]).
+size_t relay_build_command(uint8_t *d, uint8_t code, uint16_t player_id, const char *arg, size_t arg_len)
+{
+    uint16_t h = 0x64;
+    memcpy(d, &h, sizeof(h));
+    d[2] = code;
+    memcpy(d + 3, arg, arg_len);
+    memcpy(d + 3 + arg_len, &player_id, sizeof(player_id)); // the player id stays last: it is the relay's u16 tag, the instance (u32) follows
+    return 5 + arg_len;
+}
+
+// The one send to the logic: a frame on the engine's connection (milestone; it was a datagram to 127.0.0.1:6621). Every frame ends with the instance tag (u32, this GameSrv's server_id), after
+// the player id: the engine puts it on what it sends back (relay_deliver). Never blocks the instance thread: what the socket does not take waits in the link's buffer.
+ssize_t relay_send_logic(GameSrv *srv, const uint8_t *d, size_t n)
+{
+    return relay_link_send(&relay_link, d, n, srv->server_id);
+}
+
+// milestone: a join tells the engine which instance the player is in (0x65, 1, the player id), before the client's 0x90, so the notes it sends for the load carry the right tag.
+void GameSrv_ForwardHello(GameSrv *srv, uint16_t player_id)
+{
+    uint8_t d[5] = { 0x65, 0, 1 };
+    memcpy(d + 3, &player_id, sizeof(player_id));
+    ssize_t sent = relay_send_logic(srv, d, sizeof(d));
+    log_info("milestone hello: player %u joined instance %u, sent %zd", player_id, srv->server_id, sent);
+}
+
+void GameSrv_ForwardPlayerCommand(GameSrv *srv, uint16_t player_id, uint8_t code, const char *arg, size_t arg_len)
+{
+    uint8_t d[5 + PLAYER_CMD_ARG_MAX];
+    size_t n = relay_build_command(d, code, player_id, arg, arg_len);
+    ssize_t sent = relay_send_logic(srv, d, n);
+    log_info("milestone player command %u (%zu arg bytes) from player %u forwarded to the logic, sent %zd", code, arg_len, player_id, sent);
+}
+
+// B10 O2: 0x4D, a merchant buy or sell (TRANSACT), and 0x6C, identify with a kit [kit, item]; the logic's merchant and items.
+// B10 O4: 0x5C / 0x5D / 0x5E, the bar edit in an outpost (set a slot, load a bar, swap two slots); the logic's bar, its rules.
+// Bundle 6: 0x7E, a double click on an item in a bag (ITEM_USE: the item id), the logic's consumables.
+// milestone: the client messages the logic needs, one list (tested). 0x0F: an attribute's + (author: level up yes); 0x39: a double click on an npc (GWCA GoNPC: agent, call target), the trainer's talk
+// spec: 0x0E, an attribute's - (the same fields as 0x0F's +): the logic's rule says whose and whether (a lower only in a town).
+// spec: 0x77 to 0x7B, the salvage session (open [u16 session, u32 kit, u32 item], cancel, done, materials, upgrade [u8 which]): the logic's kits.
+// spec: 0x4A, TRANSACT's short form: the client sends it in place of 0x4D when every item goes whole (the Sell page; 0091f300 via 00814d10):
+// [u8 type, u32, n + 16 ids given, u32 gold, n + 16 ids received], no count arrays; the logic's merchant, the same answer (0xCC / 0xC6).
+#define RELAY_FORWARD_MAX 196 // the longest forward (0x4D TRANSACT: 187), what one appends (0x90: 5) and the player id; tested
+bool relay_forwards(uint16_t h)
+{
+    static const uint16_t list[] = {0x90, 0x3E, 0x47, 0x28, 0x26, 0x33, 0xA7, 0x3D, 0x15, 0x16, 0x1A, 0x1B, 0x1C, 0x23, 0x46, 0x27, 0x30, 0x3F, 0x51, 0x3B, 0x0F, 0x0E, 0x39, 0x7E, 0x80, 0x7F, 0x5C, 0x5D, 0x5E, 0x4D, 0x6C, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x4A, 0x5B, 0x5A};
+    for (size_t i = 0; i < sizeof(list) / sizeof(list[0]); ++i) if (list[i] == h) return true;
+    return false;
+}
+
+// B9: the slot of her equipped bag that holds item (OT's EquippedItemSlot order), 0xFF when she does not wear it: the logic knows her
+// armor pieces by slot, not by OT's item ids.
+uint8_t relay_worn_slot(GmPlayer *player, uint32_t item)
+{
+    if (player == NULL || item == 0) return 0xFF;
+    for (uint32_t slot = 0; slot < player->bags.equipped_items.slot_count && slot < EquippedItemSlot_Count; ++slot) {
+        if (player->bags.equipped_items.items[slot] == item) return (uint8_t) slot;
+    }
+    return 0xFF;
+}
+
+// rev T1 (demo): a client message the logic needs goes to the engine on the logic wire as it arrives, one frame in the relay's form:
+// plain header (OT's own carries the 0x8000 mask), then OT's unpacked fields. OT's own handling stays. Scratch only.
+void GameSrv_ForwardToLogic(GameSrv *srv, uint16_t player_id, const GameCliMsg *msg)
+{
+    uint16_t h = msg->header & ~GAME_CMSG_MASK;
+    if (!relay_forwards(h)) {
+        return;
+    }
+    uint8_t d[RELAY_FORWARD_MAX];
+    size_t n = GAME_CMSG_FORMATS[h].unpack_size;
+    memcpy(d, msg->buffer, n);
+    memcpy(d, &h, sizeof(h));
+    if (h == 0x90) { // the loaded character's class, one byte on the end, then its agent id: the logic has no other way to learn them
+        GmPlayer *player = GameSrv_GetPlayer(srv, player_id);
+        d[n++] = player != NULL ? (uint8_t) player->primary_profession : 0;
+        uint32_t agent = player != NULL ? player->agent_id : 0; // rev F58: 1 only on a fresh server; a return gets the next free id
+        memcpy(d + n, &agent, sizeof(agent)), n += sizeof(agent);
+    }
+    if (h == 0x80) { // B9: an upgrade dropped on an item (u16, the item at 4): one byte on the end, the item's worn slot or 0xFF
+        d[n++] = relay_worn_slot(GameSrv_GetPlayer(srv, player_id), relay_u32(d + 4));
+    }
+    memcpy(d + n, &player_id, sizeof(player_id)), n += sizeof(player_id); // coop: whose message, OT's player id, on the end of every forward
+    ssize_t sent = relay_send_logic(srv, d, n);
+    const uint8_t *b = msg->buffer;
+    if (h == 0x3E || h == 0x47 || h == 0x1B) {
+        log_info("rev forward 0x%X, %zu B, sent %zd: x %.1f y %.1f plane %u", h, n, sent, relay_f32(b + 2), relay_f32(b + 6), relay_u32(b + 10));
+    } else if (h == 0x33) {
+        log_info("rev forward 0x33, %zu B, sent %zd: agent %u", n, sent, relay_u32(b + 2));
+    } else if (h == 0x1A) {
+        log_info("rev forward 0x1A, %zu B, sent %zd: agent %u, x %.1f y %.1f plane %u", n, sent, relay_u32(b + 2), relay_f32(b + 6), relay_f32(b + 10), relay_u32(b + 14));
+    } else if (h == 0x15 || h == 0x16) {
+        log_info("rev forward 0x%X, %zu B, sent %zd: agent %u, %u", h, n, sent, relay_u32(b + 2), relay_u32(b + 6));
+    } else if (h == 0x46 || h == 0x27) { // a skill press: 0x27 for an attack skill, 0x46 for the rest
+        log_info("rev forward 0x%X, %zu B, sent %zd: skill %u, instance %u, target %u, flag %u", h, n, sent, relay_u32(b + 2), relay_u32(b + 6), relay_u32(b + 10), b[14]);
+    } else if (h == 0x23) {
+        log_info("rev forward 0x23, %zu B, sent %zd: type %u, agent %u", n, sent, b[2], relay_u32(b + 3));
+    } else if (h == 0x3D) {
+        log_info("rev forward 0x3D, %zu B, sent %zd: x %.1f y %.1f, %u, %.3f %.3f, %u", n, sent, relay_f32(b + 2), relay_f32(b + 6), relay_u32(b + 10), relay_f32(b + 14), relay_f32(b + 18), relay_u32(b + 22));
+    } else if (h == 0x26 || h == 0x3F || h == 0x51 || h == 0x39) {
+        log_info("rev forward 0x%X, %zu B, sent %zd: agent %u, u8 %u", h, n, sent, relay_u32(b + 2), b[6]);
+    } else if (h == 0x30 || h == 0x3B) { // equip: the item; a dialog pick: the button's id, as its 0x7E sent it
+        log_info("rev forward 0x%X, %zu B, sent %zd: %u", h, n, sent, relay_u32(b + 2));
+    } else {
+        log_info("rev forward 0x%X, %zu B, sent %zd", h, n, sent);
+    }
+}
+
 int GameSrv_ProcessPlayerMessage(GameSrv *srv, uint16_t player_id, GameCliMsg *msg)
 {
     int err = ERR_OK;
+    GameSrv_ForwardToLogic(srv, player_id, msg);
+    // F-7c: his key walk is open from his own 0x3D (a driven hero's walks her) until a 0x47, 0x3E, 0x28, Space (0x26/0x33) or a skill press
+    // (0x46/0x27): after Space or most presses the client sends no 0x3D/0x47 even with W down until a new key-down, and the walk-in is the
+    // logic's (notes 18:31Z and 18:47Z: 0081a470 -> 00534930). A press that leaves W steering re-opens it with W's next 0x3D.
+    uint16_t h = msg->header & ~GAME_CMSG_MASK;
+    GmAgent *own;
+    if ((h == 0x3D || h == 0x47 || h == 0x3E || h == 0x28 || h == 0x26 || h == 0x33 || h == 0x46 || h == 0x27) && (own = GameSrv_GetAgentByPlayerId(srv, player_id)) != NULL) {
+        own->key_by = h == 0x3D && !relay_drives_other(srv, player_id, own->agent_id) ? player_id + 1u : 0;
+    }
     switch (msg->header) {
     case GAME_CMSG_DISCONNECT:
         err = GameSrv_HandleDisconnect(srv, player_id);
         break;
     case GAME_CMSG_HEARTBEAT:
+        break;
+    case GAME_CMSG_EQUIP_ITEM: // rev: the bags are here, so the swap is too; the logic reads the forward
+        relay_equip(srv, player_id, relay_u32(msg->buffer + 2));
         break;
     case GAME_CMSG_PING_REPLY:
         break;
@@ -1892,6 +2115,9 @@ int GameSrv_ProcessPlayerMessage(GameSrv *srv, uint16_t player_id, GameCliMsg *m
     case GAME_CMSG_LAST_POS_BEFORE_MOVE_CANCELED:
         err = GameSrv_HandleLastPosOnMoveCanceled(srv, player_id, &msg->last_pos_before_move_canceled);
         break;
+    case GAME_CMSG_MASK | 0x3D: // rev demo: a keyboard walk; x, y, plane lead as in 0x47, then the walk's offset (F-2)
+        err = GameSrv_HandleKeyWalk(srv, player_id, &msg->key_walk);
+        break;
     case GAME_CMSG_DROP_ITEM:
         err = GameSrv_HandleDropItem(srv, player_id, &msg->drop_item);
         break;
@@ -1920,6 +2146,228 @@ void GameSrv_Poll(GameSrv *srv)
     }
 }
 
+// rev: 0x1A6 from the logic is the transfer order: the map (F51: a row or nothing) and the arrival point, in the blob's first
+// 8 B. OT's own path does the rest. The client's instance ends here, so the relay's tables do too (F52). Its target goes, or for the
+// world every player: GW's party travels together.
+static void relay_transfer(GameSrv *srv, GmPlayer *who)
+{
+    GameSrv_TransferGameServerInfo *in = &srv->srv_msg.transfer_game_server_info;
+    GmMapConfig *row = GetMapConfigForMapId((MapId) in->map_id);
+    if (row == NULL) {
+        log_warn("rev transfer: dropped, map %u, rule F51", in->map_id);
+        return;
+    }
+    Vec2f arrival;
+    memcpy(&arrival, in->host, sizeof(arrival));
+    relay_reset(srv);
+    GmDistrict to = srv->district;
+    to.map_id = in->map_id;
+    to.map_type = row->town ? MapType_MainTown : MapType_MainExplorable;
+    log_info("rev transfer: to map %u, arrival %.1f %.1f", in->map_id, arrival.x, arrival.y);
+    uint16_t ids[64];
+    size_t k = 0;
+    for (size_t i = 0; i < (size_t)stbds_hmlen(srv->connections) && k < ARRAY_SIZE(ids); ++i) ids[k++] = srv->connections[i].value.player_id;
+    for (size_t i = 0; i < k; ++i) {
+        GmPlayer *player = GameSrv_GetPlayer(srv, ids[i]);
+        if (player != NULL && (who == NULL || who == player)) {
+            GameSrvCtrl_StartPlayerTransfer(srv, player, to, arrival); // milestone: the arrival goes with the transfer; the instance that loads him sets it (HandleTransferConnection)
+        }
+    }
+}
+
+// One datagram from the logic, in srv_msg, n bytes: the message, then a u16 target (coop): 0 the world (every connection), else one OT
+// player id (its connection only; OT's own one-player send). An unknown target is dropped (F64); 0x1C3 and 0x13E name their owner by it (F66).
+static void relay_route(GameSrv *srv, size_t n)
+{
+    uint16_t h = srv->srv_msg.header, to = 0;
+    if (n >= 4) memcpy(&to, srv->srv_msg.buffer + n - 2, sizeof(to)), n -= 2;
+    else n = 0;
+    GmPlayer *who = to != 0 ? GameSrv_GetPlayer(srv, to) : NULL;
+    GameConnection *conn = who != NULL ? GameSrv_GetConnection(srv, who->conn_token) : NULL;
+    bool sized = 2 <= n && h < GAME_SMSG_COUNT && GAME_SMSG_FORMATS[h].header == h && n == GAME_SMSG_FORMATS[h].unpack_size;
+    if (to != 0 && conn == NULL) {
+        log_warn("rev logic port: dropped 0x%X, %zu B, rule F64 (target %u)", h, n, to);
+        return;
+    }
+    if (sized && h == GAME_SMSG_TRANSFER_GAME_SERVER_INFO) {
+        relay_transfer(srv, who);
+        return;
+    }
+    if (sized && relay_own(srv, srv->srv_msg.buffer, to)) {
+        log_info("rev logic port: kept the player's 0x%X note, %u, for %u", h, relay_u32(srv->srv_msg.buffer + (h == 0x9C ? 6 : 10)), to);
+        return;
+    }
+    if (sized && relay_note_body(srv, srv->srv_msg.buffer, n, to)) {
+        log_info("rev logic port: kept the player's body 0x%X note", h);
+        return;
+    }
+    if (sized && h == GAME_SMSG_WORLD_SIMULATION_TICK) {
+        // milestone (the active-pause test): the logic's own 0x1E is never relayed, it holds or releases the clock: delta 0 holds, any other releases.
+        // The pings stay on OT's own loop, so the client keeps its connection while the world is still.
+        srv->world_frozen = srv->srv_msg.world_simulation_tick.delta_ms == 0;
+        log_info("milestone logic port: the world clock %s", srv->world_frozen ? "held" : "released");
+        return;
+    }
+    int rule = sized ? relay_check(srv, srv->srv_msg.buffer) : 12;
+    if (rule == 0 && who == NULL && (h == GAME_SMSG_PARTY_HERO_ADD || h == GAME_SMSG_PARTY_HERO_REMOVE || h == GAME_SMSG_PARTY_HENCHMAN_ADD || h == GAME_SMSG_PARTY_HENCHMAN_REMOVE || h == GAME_SMSG_ITEM_MOVED_TO_LOCATION || h == GAME_SMSG_ITEM_REMOVE || (0x169 <= h && h <= 0x16B) || (0x163 <= h && h <= 0x167) || h == 0xC3 || h == 0xCA || h == 0xC4 || h == 0x84 || h == 0xF9 || h == 0x85 || h == 0xCC || h == 0xC6 || h == 0xE0 || h == 0xE1 || h == 0xCB || h == 0xD7 || h == 0xD4 || h == 0xD5)) rule = 66;
+    if (rule != 0) {
+        log_warn("rev logic port: dropped 0x%X, %zu B, rule F%d", h, n, rule);
+        return;
+    }
+    GmAgent *own;
+    if (h == GAME_SMSG_AGENT_MOVE_TO_POINT && (own = GameSrv_GetAgent(srv, srv->srv_msg.move_agent_to_point.agent_id)) != NULL && own->key_by != 0 &&
+        !relay_drives_other(srv, own->key_by - 1, own->agent_id)) { // a take with W open starts in a note, no key message: his follow goes (rev 18:48Z)
+        // F-7c: his key walk is open, so the client's body is his keys'. The logic's walk-in crossed his fresh 0x3D in flight (computed on its
+        // poll before the 0x3D reached it) and re-aimed only the client's copy of him while W walked the body: 497 u apart at the next
+        // answer, a 392 u snap (rev out-f7c2 42.372). Dropped, with any other 0x29 the logic sends for him while his keys walk him.
+        log_info("F-7c logic port: dropped the player's walk to %.1f %.1f: his key walk is open", srv->srv_msg.move_agent_to_point.dest.x, srv->srv_msg.move_agent_to_point.dest.y);
+        return;
+    }
+    if (h == GAME_SMSG_AGENT_MOVE_TO_POINT && (own = GameSrv_GetAgent(srv, srv->srv_msg.move_agent_to_point.agent_id)) != NULL) {
+        // The logic walks the player in: OT's own path, so its copy walks too and it sends the client the 0x29s. The
+        // logic's plane can be stale: PathNearest finds the right one.
+        GmPos dest = {0};
+        dest.v2 = srv->srv_msg.move_agent_to_point.dest;
+        dest.plane = srv->srv_msg.move_agent_to_point.plane;
+        log_info("rev logic port: player walk to %.1f %.1f plane %u", dest.x, dest.y, dest.plane);
+        GameSrv_WalkAgent(srv, own, dest);
+        return;
+    }
+    if (h == GAME_SMSG_AGENT_MOVE_TO_POINT || h == GAME_SMSG_AGENT_UPDATE_SPEED) {
+        // F-6: a 0x2B ticks first too. It sets the client's layer STALE flag and only its 0x29 clears it (notes 12:23Z); the 0x29's tick
+        // alone put a 0x1E between them, which ran a foe's queued arrival with STALE set: the assert AgAgent.cpp:1198 (rev out-f6-b1, foe 113).
+        // Ticked here, the 0x29 right behind it in the same frame gets none (WorldTick: no 0x1E of 0 ms): 0x1E, 0x2B, 0x29.
+        // F-1 stutter: the clock first, as OT's own moves (GameSrv_UpdateAgentDestination). The client stamps the walk's arrival from the clock
+        // only a 0x1E moves (005fb100, 005fcae0); up to 500 ms stale, its drawn agent is past that arrival and snaps onto the dest (00603060).
+        // The tick builds its 0x1E in srv_msg: the walk is kept aside.
+        GameSrvMsg walk = srv->srv_msg;
+        GameSrv_WorldTick(srv);
+        srv->srv_msg = walk;
+    }
+    if (h == GAME_SMSG_AGENT_UPDATE_POSITION && (own = GameSrv_GetAgent(srv, srv->srv_msg.update_agent_position.agent_id)) != NULL) {
+        // The logic snapped the player: OT's copy goes too, or its next path starts from the old spot. F-7c: and his key walk is over (a fall's
+        // respawn, a drive's end: the body is the logic's); W still down re-opens it with its next 0x3D (rev 18:48Z).
+        own->key_by = 0;
+        GameSrv_PlaceAgent(own, srv->srv_msg.update_agent_position.position, srv->srv_msg.update_agent_position.plane);
+    }
+    if (h == GAME_SMSG_PARTY_HERO_ADD) {
+        // The logic knows neither id; OT's list is at zone load, before the logic is ready. An unknown party id is ignored.
+        srv->srv_msg.add_party_hero.party_id = who->party_id;
+        srv->srv_msg.add_party_hero.owner_player_id = who->player_id;
+    }
+    if (h == GAME_SMSG_PARTY_HERO_REMOVE) { // the same two ids, as its add
+        srv->srv_msg.remove_party_hero.party_id = who->party_id;
+        srv->srv_msg.remove_party_hero.player_id = who->player_id;
+    }
+    if (h == GAME_SMSG_PARTY_HENCHMAN_ADD || h == GAME_SMSG_PARTY_HENCHMAN_REMOVE) {
+        memcpy(srv->srv_msg.buffer + 2, &who->party_id, sizeof(uint16_t)); // the party id, as 0x1C3's: the hirer's party
+    }
+    if (h == GAME_SMSG_ITEM_MOVED_TO_LOCATION) {
+        if (srv->srv_msg.item_move_to_location.bag_id == BagModelId_EquippedItems &&
+            srv->srv_msg.item_move_to_location.slot < who->bags.equipped_items.slot_count) {
+            uint8_t slot = srv->srv_msg.item_move_to_location.slot;
+            uint32_t prev = who->bags.equipped_items.items[slot];
+            if (prev != 0 && conn != NULL) {
+                GameSrvMsg rm = {0};
+                rm.item_remove.header = GAME_SMSG_ITEM_REMOVE;
+                rm.item_remove.stream_id = 1;
+                rm.item_remove.item_id = prev;
+                GameConnection_SendMessage(conn, &rm, sizeof(rm.item_remove));
+            }
+            srv->srv_msg.item_move_to_location.bag_id = who->bags.equipped_items.bag_id;
+            who->bags.equipped_items.items[slot] = srv->srv_msg.item_move_to_location.item_id;
+        } else {
+            // The logic names the item, OT holds the bag: the first free backpack slot. A full bag drops it.
+            int room = relay_free_slot(&who->bags.backpack);
+            if (room < 0) {
+                log_warn("rev logic port: dropped 0x13E, no free slot");
+                return;
+            }
+            srv->srv_msg.item_move_to_location.bag_id = who->bags.backpack.bag_id;
+            srv->srv_msg.item_move_to_location.slot = (uint8_t) room;
+            who->bags.backpack.items[room] = srv->srv_msg.item_move_to_location.item_id;
+        }
+    }
+    if (h == GAME_SMSG_ITEM_REMOVE) {
+        // Bundle 6: a used-up item leaves its owner's backpack (the logic names it, OT holds the bag). An item that is not there drops (F23).
+        int at = -1;
+        for (int slot = 0; slot < who->bags.backpack.slot_count; ++slot) {
+            if (srv->srv_msg.item_remove.item_id != 0 && who->bags.backpack.items[slot] == srv->srv_msg.item_remove.item_id) at = slot;
+        }
+        if (at < 0) {
+            log_warn("rev logic port: dropped 0x14D, rule F23 (item %u is not in the backpack of %u)", srv->srv_msg.item_remove.item_id, to);
+            return;
+        }
+        who->bags.backpack.items[at] = 0;
+    }
+    log_info("rev logic port: relayed 0x%X, %zu B, to %s: %u %u", h, n, to == 0 ? "the world" : "one player", relay_u32(srv->srv_msg.buffer + 2), relay_u32(srv->srv_msg.buffer + 6));
+    if (h == 0x7E && n >= 267) { // a dialog row: its id (the 0x3B answer) and its label text, so a feed can pick a row by text (the literal's codes cut)
+        const uint8_t *m = srv->srv_msg.buffer;
+        char label[129] = {0};
+        uint32_t len = relay_u32(m + 3), k = 0;
+        for (uint32_t i = 0; i < len && i < 128 && 7 + 2 * i + 2 <= n; ++i) {
+            uint16_t c = (uint16_t) (m[7 + 2 * i] | m[8 + 2 * i] << 8);
+            if (0x20 <= c && c < 0x7F) label[k++] = (char) c;
+        }
+        log_info("rev logic port: dialog row id %u kind %u text \"%s\"", relay_u32(m + 263), m[2], label);
+    }
+    if (h == 0xE9) { // the whole record, so a take reads every field (the line above prints the first two)
+        char fields[15 * 12 + 1] = {0};
+        for (size_t i = 0, w = 0; i < 15 && n >= 2 + 4 * (i + 1); ++i) w += (size_t) snprintf(fields + w, sizeof(fields) - w, "%u ", relay_u32(srv->srv_msg.buffer + 2 + 4 * i));
+        log_info("rev logic port: 0xE9 fields %s", fields);
+    }
+    if (conn != NULL) GameConnection_SendMessage(conn, &srv->srv_msg, n);
+    else GameSrv_BroadcastMessage(srv, &srv->srv_msg, n);
+    if (h == GAME_SMSG_WORLD_CREATE_AGENT) relay_tail_release(srv, relay_u32(srv->srv_msg.buffer + 2), false); // milestone
+}
+
+// milestone: a held load goes on once its player's driven agent has spawned (spawned: that agent), or, after 3 s, on the player's own agent.
+static void relay_tail_release(GameSrv *srv, uint32_t spawned, bool late)
+{
+    for (uint32_t id = 1; id < 0x100; ++id) {
+        if (srv->relay.note[id].tail_since == 0) continue;
+        if (!late ? relay_drive_of(srv, id) != spawned : relay_elapsed((uint64_t) srv->current_frame_time, srv->relay.note[id].tail_since) < 3000) continue;
+        GmPlayer *player = GameSrv_GetPlayer(srv, id);
+        GameConnection *conn = player != NULL ? GameSrv_GetConnection(srv, player->conn_token) : NULL;
+        if (late) log_warn("rev drive: no 0x20 of agent %u in 3 s, player %u loads on its own agent", relay_drive_of(srv, id), id);
+        if (conn == NULL) { srv->relay.note[id].tail_since = 0; continue; }
+        relay_load_tail(srv, conn, player, late ? player->agent_id : spawned);
+    }
+}
+
+// rev run-w: the logic port. Each datagram to 127.0.0.1:6620 is one game server message in its unpacked form (u16
+// header, then the fields of msgdefs.info, packed), then its target (relay_route). One verb for every message: the logic
+// process (the Godot stub on hybrid/rev) decides what to send. Scratch only; one game server per run.
+// milestone: the logic wire is a TCP stream (RelayCheck.c, relay_link_main). The listener and the one reader thread start with the PROCESS (main), before any instance: an instance exists only after a
+// client's Play, and the engine (and demo.sh, which waits for its connection before it starts the client) must find 6620 up, and the join hello must find the connection. Idempotent.
+bool GameSrv_RelayLogicStart(void)
+{
+    static bool started, ok; // under relay_reader
+    pthread_mutex_lock(&relay_reader);
+    if (!started) {
+        started = true;
+        pthread_t th;
+        if (relay_link_listen(&relay_link, 6620) == 0) {
+            log_error("milestone logic wire: could not listen on 127.0.0.1:6620, %d", errno);
+        } else if (pthread_create(&th, NULL, relay_link_main, &relay_link) != 0) {
+            log_error("milestone logic wire: the reader thread did not start, %d", errno);
+        } else {
+            pthread_detach(th);
+            ok = true;
+            log_info("milestone logic wire: listening on 127.0.0.1:6620 (TCP, its own reader thread)");
+        }
+    }
+    pthread_mutex_unlock(&relay_reader);
+    return ok;
+}
+
+// Each instance frame: the frames the reader put in this instance's inbox, routed on the instance's own thread.
+void GameSrv_RelayLogicPort(GameSrv *srv)
+{
+    uint8_t *buf = srv->srv_msg.buffer; size_t len;
+    while (relay_inbox_pop(srv, buf, &len)) relay_route(srv, len);
+}
+
 void GameSrv_Update(GameSrv *srv)
 {
     int err;
@@ -1941,11 +2389,16 @@ void GameSrv_Update(GameSrv *srv)
     }
 
     GamePlayerMsgArray msgs = srv->messages;
+    size_t held = 0;
     for (size_t idx = 0; idx < msgs.len; ++idx) {
         GamePlayerMsg *msg = &msgs.ptr[idx];
+        if (msg->msg.header == GAME_CMSG_INSTANCE_LOAD_REQUEST_PLAYERS && relay_hold_load(srv, current_time, msg->player_id)) {
+            msgs.ptr[held++] = *msg; // the load waits for the logic's notes (RelayCheck.c), kept for the next tick
+            continue;
+        }
         GameSrv_ProcessPlayerMessage(srv, msg->player_id, &msg->msg);
     }
-    array_clear(&srv->messages);
+    srv->messages.len = held;
 
     if (GAME_SRV_TIME_BETWEEN_PING_MS <= (current_time - srv->last_ping_request)) {
         srv->last_ping_request = current_time;
@@ -1955,6 +2408,9 @@ void GameSrv_Update(GameSrv *srv)
             GameSrv_SendPing(srv, conn);
         }
     }
+
+    GameSrv_RelayLogicPort(srv);
+    relay_tail_release(srv, 0, true); // milestone
 
     if (GAME_SRV_MAX_TIME_BETWEEN_WORLD_TICK_MS <= (current_time - srv->last_world_tick)) {
         GameSrv_WorldTick(srv);
@@ -2047,20 +2503,16 @@ cleanup:
 
 void GameSrv_ThreadEntry(void *param)
 {
-    int err;
     GameSrv *srv = (GameSrv *)param;
-
-    // We are the owner of the thread, so we free the result as soon as it exist.
-    if ((err = sys_thread_detach(&srv->thread)) != 0) {
-        log_error("Failed to detach the GameSrv thread");
-        return;
-    }
 
     log_debug("Server %" PRIu32 " started...", srv->server_id);
 
+    relay_inbox_init(srv);
+    relay_attach(srv);
     while (!srv->quit_signaled) {
         GameSrv_Update(srv);
     }
+    relay_detach(srv);
 
     log_warn("Missing a lot of freeing here!!");
 }
@@ -2078,6 +2530,13 @@ int GameSrv_Start(GameSrv *srv)
     }
 
     if ((err = sys_thread_create(&srv->thread, GameSrv_ThreadEntry, srv)) != 0) {
+        return err;
+    }
+
+    // Detached here, not in the thread: the thread can run before sys_thread_create stores the handle,
+    // and its own detach then saw 0 and the server never started (intermittent, rev lg4 and pv0 s2).
+    if ((err = sys_thread_detach(&srv->thread)) != 0) {
+        log_error("Failed to detach the GameSrv thread");
         return err;
     }
 
