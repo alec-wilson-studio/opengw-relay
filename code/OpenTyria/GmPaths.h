@@ -125,4 +125,8 @@ typedef struct Waypoint {
 } Waypoint;
 typedef array(Waypoint) WaypointArray;
 
+PathTrapezoid* PathFindTrapezoid(GmPathContext *context, GmPos pos);
+GmPos PathNearest(GmPathContext *context, GmPos pos);
 bool PathFinding(GmPathContext *context, GmPos src_pos, GmPos dst_pos, WaypointArray *waypoints);
+enum { PATH_START_NO_MAP, PATH_START_HELD, PATH_START_SNAPPED, PATH_START_OFF };
+GmPos PathStraightEnd(GmPathContext *context, GmPos pos, Vec2f dest, int *how);

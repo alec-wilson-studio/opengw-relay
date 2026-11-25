@@ -277,7 +277,9 @@ int GameSrv_HandleDropItem(GameSrv *srv, uint16_t player_id, GameSrv_DropItem *m
         return ERR_OK;
     }
 
+    // milestone: CreateAgent can grow the agents table (a realloc), so the player's agent is fetched again after it, not held across it.
     GmAgent *item_agent = GameSrv_CreateAgent(srv);
+    player_agent = GameSrv_GetAgent(srv, player->agent_id);
     item_agent->model_id = item->item_id;
     item_agent->agent_type = AgentType_Item;
     item_agent->position.v2 = Vec2fAdd(player_agent->position.v2, (Vec2f) { 30.f, 30.f });

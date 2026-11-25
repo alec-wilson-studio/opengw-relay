@@ -43,6 +43,7 @@ typedef struct GmParty {
 typedef GmIdTable(GmParty) GmPartyArray;
 
 GmParty* GameSrv_CreateParty(GameSrv *srv);
+void GameSrv_RemovePlayerFromParty(GameSrv *srv, uint16_t party_id, uint32_t player_id);
 GmParty* GameSrv_GetParty(GameSrv *srv, uint16_t party_id);
 void GmParty_AddPlayer(GmParty *party, uint32_t agent_id, uint16_t player_id);
 

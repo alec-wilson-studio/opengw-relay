@@ -68,7 +68,7 @@ int sqlite3_column_bitmap_impl(sqlite3_stmt *stmt, int iCol, uint32_t *buffer, s
         return ERR_UNSUCCESSFUL;
     }
 
-    size_t length = (size_t)err / sizeof(unsigned long);
+    size_t length = (size_t)err / sizeof(uint32_t); // rc1 Linux port: was unsigned long (8 bytes on Linux)
     if (size < length) {
         return ERR_BUFFER_TOO_SMALL;
     }
@@ -359,7 +359,7 @@ int Db_Open(Database *result, const char *path)
     }
 
     array_clear(&builder);
-    appendf(&builder, "UPDATE %s SET %s = ? WHERE %s = ?;", "accounts", DbAccountColsName[DbAccountCols_current_char_id]);
+    appendf(&builder, "UPDATE %s SET %s = ? WHERE %s = ?;", "accounts", DbAccountColsName[DbAccountCols_current_char_id], DbAccountColsName[DbAccountCols_account_id]); // rc1: upstream passed 2 args for 3 %s
     if ((err = sqlite3_prepare_v2(conn, builder.ptr, (int)builder.len, &result->stmt_update_last_played_character, 0)) != SQLITE_OK) {
         goto exit_on_error;
     }
@@ -504,7 +504,7 @@ int DbAccount_from_stmt(sqlite3_stmt *stmt, int idx, DbAccount *result)
     if (((err = sqlite3_column_uuid(stmt, idx + DbAccountCols_account_id, &result->account_id)) != 0) ||
         ((err = sqlite3_column_i64(stmt, idx + DbAccountCols_created_at, &result->created_at)) != 0) ||
         ((err = sqlite3_column_i64(stmt, idx + DbAccountCols_updated_at, &result->updated_at)) != 0) ||
-        ((err = sqlite3_column_bool(stmt, idx + DbAccountCols_eula_accepted, &result->eula_accepted)) != 0) ||
+        ((err = sqlite3_column_u32(stmt, idx + DbAccountCols_eula_accepted, &result->eula_accepted)) != 0) ||
         ((err = sqlite3_column_uuid(stmt, idx + DbAccountCols_current_char_id, &result->current_char_id)) != 0) ||
         ((err = sqlite3_column_u16(stmt, idx + DbAccountCols_current_territory, &result->current_territory)) != 0) ||
         ((err = sqlite3_column_u16(stmt, idx + DbAccountCols_storage_gold, &result->storage_gold)) != 0) ||
@@ -968,6 +968,23 @@ int Db_GetItems(Database *database, GmUuid account_id, GmUuid char_id, DbItemArr
     }
 
     return_close(ERR_OK, stmt);
+}
+
+int Db_SetEulaAccepted(Database *database, GmUuid account_id, uint32_t value)
+{
+    // rev: stores the agreement value the client accepted (AUTH_CMSG_ACCEPT_EULA); 0 = never accepted.
+    sqlite3_stmt *stmt = NULL;
+    int err = sqlite3_prepare_v2(database->conn, "UPDATE accounts SET eula_accepted = ? WHERE account_id = ?", -1, &stmt, 0);
+    if (err == SQLITE_OK && (err = sqlite3_bind_int64(stmt, 1, value)) == SQLITE_OK &&
+        (err = sqlite3_bind_uuid(stmt, 2, account_id)) == SQLITE_OK) {
+        err = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (err != SQLITE_DONE) {
+        log_warn("Failed to store eula_accepted, err: %d (%s)", err, sqlite3_errstr(err));
+        return ERR_UNSUCCESSFUL;
+    }
+    return ERR_OK;
 }
 
 int Db_UpdateLastPlayedCharacter(Database *database, GmUuid account_id, GmUuid char_id)

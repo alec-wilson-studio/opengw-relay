@@ -54,7 +54,8 @@ uint64_t sys_get_monotonic_time_ms()
         log_error("clock_gettime(CLOCK_MONOTONIC) failed, err: %d", errno);
         abort();
     }
-    return (uint64_t)ts.tv_sec + (uint64_t)(ts.tv_nsec / 1000);
+    // rev run-u: milliseconds, as GetTickCount64 on Windows (was seconds plus microseconds: drops ~999000 every second).
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
 int sys_socket(uintptr_t *result, int af, int type, int protocol)
@@ -106,7 +107,8 @@ int sys_connect(uintptr_t fd, const struct sockaddr *addr, int namelen)
     if (connect(fd, addr, namelen) != -1) {
         return 0;
     } else {
-        return errno;
+        // rev run-t: a pending non-blocking connect is EINPROGRESS on Linux, WSAEWOULDBLOCK on Windows; the caller expects the latter.
+        return errno == EINPROGRESS ? EWOULDBLOCK : errno;
     }
 }
 
@@ -134,6 +136,11 @@ int sys_accept(uintptr_t *result, uintptr_t fd, struct sockaddr *addr, int *addr
 
     int socket;
     if ((socket = accept((int)fd, addr, &socklen)) != -1) {
+        // rev: Linux accept() does not inherit O_NONBLOCK (Windows does); AuthSrv's read loop reads until would-block.
+        if (sys_enable_nonblocking(socket, true) != 0) {
+            close(socket);
+            return EINVAL;
+        }
         *addrlen = (int)socklen;
         *result = socket;
         return 0;
@@ -324,4 +331,10 @@ void sys_mutex_unlock(Mutex *mtx)
         log_error("pthread_mutex_lock failed, err: %d", err);
         abort();
     }
+}
+
+// rc1 Linux port: missing in upstream linux/sys_linux.c
+int sys_shutdown(uintptr_t fd, int flags)
+{
+    return shutdown((int)fd, flags) == 0 ? 0 : errno;
 }

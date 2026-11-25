@@ -234,6 +234,7 @@ int AuthConnection_FlushOutgoingBuffer(AuthConnection *conn)
 {
     int err;
     size_t bytes_sent;
+    log_debug("rev: auth %04" PRIXPTR " flush %zu B", conn->token, conn->outgoing.len);
     if ((err = sys_send(conn->source.socket, conn->outgoing.ptr, conn->outgoing.len, &bytes_sent)) != 0) {
         if (sys_would_block(err)) {
             conn->writable = false;
@@ -396,6 +397,14 @@ void AuthSrv_MarkAccountGameDisconnected(AuthSrv *srv, GmUuid account_id)
     }
 }
 
+// milestone: the account's pending arrival, taken once by the connection's hand-over (TransferConnection).
+Vec2f AuthSrv_TakeArrival(GlobalAccountRegistry *account)
+{
+    Vec2f arrival = account->arrival;
+    account->arrival = (Vec2f) {0};
+    return arrival;
+}
+
 GlobalAccountRegistry* AuthSrv_AddConnectedAccount(AuthSrv *srv, GmUuid account_id)
 {
     GlobalAccountRegistry connected = {0};
@@ -452,7 +461,9 @@ void AuthSrv_GetMessages(AuthSrv *srv, AuthConnection *conn)
         size_t size = conn->incoming.len - total_consumed;
 
         header = le16dec(input) & ~AUTH_CMSG_MASK;
+        log_debug("rev: auth %04" PRIXPTR " header 0x%04X avail %zu B", conn->token, (unsigned) le16dec(input), size);
         if (ARRAY_SIZE(AUTH_CMSG_FORMATS) <= header) {
+            log_warn("rev: auth %04" PRIXPTR " header index %u out of range, closing", conn->token, (unsigned) header);
             AuthSrv_CloseAuthConnection(srv, conn);
             break;
         }
@@ -462,6 +473,7 @@ void AuthSrv_GetMessages(AuthSrv *srv, AuthConnection *conn)
         size_t consumed;
         AuthCliMsg *msg = malloc(sizeof(*msg));
         if ((err = unpack_msg(format, &consumed, input, size, msg->buffer, sizeof(msg->buffer))) != 0) {
+            log_debug("rev: auth %04" PRIXPTR " unpack header index %u err %d (not-enough-data = wait)", conn->token, (unsigned) header, err);
             free(msg);
 
             if (err != ERR_NOT_ENOUGH_DATA) {
@@ -472,6 +484,17 @@ void AuthSrv_GetMessages(AuthSrv *srv, AuthConnection *conn)
             break;
         }
 
+        log_debug("rev: auth %04" PRIXPTR " unpacked header index %u, %zu B", conn->token, (unsigned) header, consumed);
+        // rev run-o: post-login headers' u32 fields as numbers; for 0x0A/0x20 only the first u32 and the u16 count
+        // of the string/array after it, never its bytes.
+        if (header == 0x0A || header == 0x0E || (0x20 <= header && header <= 0x23) || header == 0x29 || header == 0x35) {
+            bool arr = header == 0x0A || header == 0x20;
+            size_t nw = arr ? 1 : (consumed - 2) / 4 < 6 ? (consumed - 2) / 4 : 6;
+            char line[96] = ""; int at = 0;
+            for (size_t i = 0; i < nw; ++i) at += snprintf(line + at, sizeof(line) - at, " %" PRIu32, le32dec(input + 2 + 4 * i));
+            if (arr) snprintf(line + at, sizeof(line) - at, " count %u", (unsigned) le16dec(input + 6));
+            log_info("rev: auth %04" PRIXPTR " 0x%04X fields:%s", conn->token, (unsigned) le16dec(input), line);
+        }
         array_add(&conn->messages, msg);
         total_consumed += consumed;
     }
@@ -499,6 +522,7 @@ void AuthSrv_SendSessionInfo(AuthSrv *srv, AuthConnection *conn)
     msg->session_info.server_salt = conn->server_salt;
 
     AuthConnection_SendMessage(conn, msg, sizeof(msg->session_info));
+    log_debug("rev: auth %04" PRIXPTR " session info queued", conn->token);
 }
 
 void AuthSrv_SendRequestResponse(AuthConnection *conn, uint32_t req_id, uint32_t status)
@@ -528,7 +552,8 @@ void AuthSrv_SendAccountInfo(AuthConnection *conn, uint32_t req_id)
     msg->account_info.h003E = 8;
     msg->account_info.n_unk4 = sizeof(features) - 1;
     memcpy(msg->account_info.unk4, features, msg->account_info.n_unk4);
-    msg->account_info.eula_accepted = 24;
+    // rev: replay the value the client accepted (AUTH_CMSG_ACCEPT_EULA); upstream's constant 24 until then.
+    msg->account_info.eula_accepted = conn->account.eula_accepted != 0 ? (uint8_t) conn->account.eula_accepted : 24;
     msg->account_info.unk5 = 3;
 
     AuthConnection_SendMessage(conn, msg, sizeof(msg->account_info));
@@ -802,6 +827,7 @@ int AuthSrv_HandleRequestGameInstance(AuthSrv *srv, AuthConnection *conn, AuthCl
     }
 
     account->char_id = char_id;
+    account->arrival = (Vec2f) {0}; // a play from the character list starts at the map's spawnpoint
 
     size_t idx;
     if (AuthSrvCtrl_FindCompatibleGameSrv(srv, district, &idx) != 0) {
@@ -874,9 +900,12 @@ void AuthSrvCtrl_SendCompletePlayerTransfer(
     }
 }
 
-int AuthSrvCtrl_HandlePlayerLeft(AuthSrv *srv, CtrlMsg_PlayerLeft *msg)
+int AuthSrvCtrl_HandlePlayerLeft(AuthSrv *srv, CtrlConnection *conn, CtrlMsg_PlayerLeft *msg)
 {
-    AuthSrv_MarkAccountGameDisconnected(srv, msg->account_id);
+    GlobalAccountRegistry *account = AuthSrv_GetAccount(srv, msg->account_id);
+    if (account == NULL || account->current_server_id == conn->server_id) { // rev F54: a player on the way to another server stays
+        AuthSrv_MarkAccountGameDisconnected(srv, msg->account_id);
+    }
     return ERR_OK;
 }
 
@@ -901,6 +930,9 @@ int AuthSrvCtrl_HandlerStartPlayerTransfer(AuthSrv *srv, CtrlConnection *conn, C
     uint32_t player_token = random_uint32(&srv->random);
 
     GameSrvMetadata *metadata = &srv->games[idx];
+    connected->current_server_id = metadata->server_id; // rev F54: DoPostHandshake checks both
+    connected->current_player_id = player_token;
+    connected->arrival = msg->arrival; // milestone: the arrival waits on the account until its connection reaches the new instance
     if (metadata->ctrl_conn == 0) {
         AuthTransfer *transfer = array_push(&metadata->pending_transfers, 1);
         transfer->type = AuthTransferType_Game;
@@ -970,10 +1002,13 @@ int AuthSrv_HandleClientHeartbeat(AuthConnection *conn, AuthCliMsg *cli_msg)
     return ERR_OK;
 }
 
-int AuthSrv_HandleAcceptEula(AuthConnection *conn, AuthCliMsg *cli_msg)
+int AuthSrv_HandleAcceptEula(AuthSrv *srv, AuthConnection *conn, AuthCliMsg *cli_msg)
 {
-    UNREFERENCED_PARAMETER(conn);
     assert(cli_msg->header == AUTH_CMSG_ACCEPT_EULA);
+    // rev: remember the accepted value per account; a failed store is logged, not fatal.
+    log_info("rev: auth %04" PRIXPTR " accepted agreement value %u", conn->token, (unsigned) cli_msg->accept_eula.value);
+    conn->account.eula_accepted = cli_msg->accept_eula.value;
+    Db_SetEulaAccepted(&srv->database, conn->account_id, cli_msg->accept_eula.value);
     return ERR_OK;
 }
 
@@ -1195,6 +1230,7 @@ void AuthSrv_DoPostHandshake(AuthSrv *srv, Connection *conn)
         arc4_hash(conn->master_secret, msg.TransferConnection.cipher_init_key);
         msg.TransferConnection.account_id = connected->account_id;
         msg.TransferConnection.char_id = connected->char_id;
+        msg.TransferConnection.arrival = AuthSrv_TakeArrival(connected);
         CtrlConn_WriteMessage(ctrl_conn, &msg, sizeof(msg.TransferConnection));
 
         stbds_hmdel(srv->objects, conn->token);
@@ -1326,6 +1362,7 @@ void AuthSrv_ProcessAuthConnectionEvent(AuthSrv *srv, AuthConnection *conn, Even
             uint8_t *ptr = &array_at(&conn->incoming, size_at_starts);
             arc4_crypt_inplace(&conn->cipher_dec, ptr, bytes);
             array_shrink(&conn->incoming, size_at_starts + bytes);
+            log_debug("rev: auth %04" PRIXPTR " recv %zu B", conn->token, bytes);
 
             if (bytes == 0) {
                 AuthSrv_PeerDisconnected(srv, conn);
@@ -1344,6 +1381,7 @@ void AuthSrv_ProcessAuthConnectionEvent(AuthSrv *srv, AuthConnection *conn, Even
         }
 
         err = ERR_OK;
+        log_debug("rev: auth %04" PRIXPTR " dispatch header 0x%04X", conn->token, (unsigned) msg->header);
         switch (msg->header) {
         case AUTH_CMSG_SEND_COMPUTER_INFO:
             conn->n_username = msg->computer_info.n_username;
@@ -1379,7 +1417,7 @@ void AuthSrv_ProcessAuthConnectionEvent(AuthSrv *srv, AuthConnection *conn, Even
             err = ERR_UNSUCCESSFUL;
             break;
         case AUTH_CMSG_ACCEPT_EULA:
-            err = AuthSrv_HandleAcceptEula(conn, msg);
+            err = AuthSrv_HandleAcceptEula(srv, conn, msg);
             break;
         case AUTH_CMSG_ADD_ACCESS_KEY:
             err = AuthSrv_HandleAddAccessKey(conn, msg);
@@ -1389,6 +1427,13 @@ void AuthSrv_ProcessAuthConnectionEvent(AuthSrv *srv, AuthConnection *conn, Even
             break;
         case AUTH_CMSG_UPDATE_CHARACTER_SETTINGS:
             err = AuthSrv_HandleUpdateCharacterSettings(srv, conn, &msg->update_character_settings);
+            break;
+        // rev run-p: the client's command queue waits on a reply to the settings upload before it sends anything
+        // queued after it (the play request). Same layout as ASK_SERVER_RESPONSE: header, then req_id. Content dropped.
+        case AUTH_CMSG_SETTING_UPDATE_SIZE:
+            AuthSrv_SendRequestResponse(conn, msg->ask_server_response.req_id, 0);
+            break;
+        case AUTH_CMSG_SETTING_UPDATE_CONTENT:
             break;
         default:
             log_warn(
@@ -1434,7 +1479,7 @@ void AuthSrv_ProcessCtrlConnectionEvent(AuthSrv *srv, CtrlConnection *conn, Even
             err = AuthSrvCtrl_HandleServerReady(srv, conn, &msg->ServerReady);
             break;
         case CtrlMsgId_PlayerLeft:
-            err = AuthSrvCtrl_HandlePlayerLeft(srv, &msg->PlayerLeft);
+            err = AuthSrvCtrl_HandlePlayerLeft(srv, conn, &msg->PlayerLeft);
             break;
         case CtrlMsgId_StartPlayerTransfer:
             err = AuthSrvCtrl_HandlerStartPlayerTransfer(srv, conn, &msg->StartPlayerTransfer);
@@ -1448,6 +1493,13 @@ void AuthSrv_ProcessCtrlConnectionEvent(AuthSrv *srv, CtrlConnection *conn, Even
             );
         }
     }
+
+    // rev F57: left in place, every message ran again on the next event, and a second StartPlayerTransfer drew a new token.
+    for (size_t idx = 0; idx < conn->messages.len; ++idx) {
+        free(conn->messages.ptr[idx]);
+    }
+
+    array_clear(&conn->messages);
 }
 
 void AuthSrv_ProcessEvent(AuthSrv *srv, Event event)

@@ -29,7 +29,7 @@ static const char *DbSessionColsName[] = {
     X(GmUuid, account_id) \
     X(int64_t, created_at) \
     X(int64_t, updated_at) \
-    X(bool, eula_accepted) \
+    X(uint32_t, eula_accepted) \
     X(GmUuid, current_char_id) \
     X(uint16_t, current_territory) \
     X(uint16_t, storage_gold) \

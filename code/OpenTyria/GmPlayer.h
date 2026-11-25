@@ -44,7 +44,6 @@ GmPlayer* GameSrv_CreatePlayer(
 void GameSrv_RemovePlayer(GameSrv *srv, uint32_t player_id);
 GmPlayer* GameSrv_GetPlayer(GameSrv *srv, uint32_t player_id);
 
-void GameSrv_SendHardModeUnlocked(GameSrv *srv, GameConnection *conn);
 void GameSrv_SendPlayerMaxFactions(GameSrv *srv, GameConnection *conn, GmPlayer *player);
 void GameSrv_SendPlayerFactions(GameSrv *srv, GameConnection *conn, GmPlayer *player);
 void GameSrv_SendInstanceLoadPlayerName(GameSrv *srv, GameConnection *conn, GmPlayer *player);
@@ -55,6 +54,7 @@ void GameSrv_SendSkillbarUpdate(GameSrv *srv, GameConnection *conn, GmPlayer *pl
 void GameSrv_SendSkillsAndAttributes(GameSrv *srv, GameConnection *conn, GmPlayer *player);
 void GameSrv_SendPlayerHealthEnergy(GameSrv *srv, GameConnection *conn, GmPlayer *player);
 void GameSrv_SendUnlockedMaps(GameSrv *srv, GameConnection *conn, GmPlayer *player);
+void GameSrv_SendCartographyBegin(GameSrv *srv, GameConnection *conn);
 void GameSrv_SendUpdatePvpUnlockedSkills(GameSrv *srv, GameConnection *conn, GmPlayer *player);
 void GameSrv_SendUpdateUnlockedSkills(GameSrv *srv, GameConnection *conn, GmPlayer *player);
 void GameSrv_SendPlayerAttributes(GameSrv *srv, GameConnection *conn, GmPlayer *player);

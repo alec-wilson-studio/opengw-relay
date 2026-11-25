@@ -22,6 +22,7 @@ void Db_Close(Database *database);
 
 int Db_GetSession(Database *database, GmUuid user_id, GmUuid session_id, DbSession *result);
 int Db_GetAccount(Database *database, GmUuid account_id, DbAccount *result);
+int Db_SetEulaAccepted(Database *database, GmUuid account_id, uint32_t value);
 int Db_GetCharacter(Database *database, GmUuid account_id, GmUuid char_id, DbCharacter *result);
 int Db_GetCharacters(Database *database, GmUuid account_id, DbCharacterArray *results);
 int Db_CharacterBags(Database *database, GmUuid account_id, GmUuid char_id, DbBag *results, size_t count, size_t *returned);

@@ -28,6 +28,7 @@ void GameSrv_RemovePlayer(GameSrv *srv, uint32_t player_id)
         return;
     }
 
+    relay_clear_player(srv, player_id); // milestone: its notes (store, health, energy, morale, regen) go with it; the next player of this id takes the default ones
     GameSrv_CloseConnection(srv, player->conn_token);
     player->conn_token = 0;
 
@@ -38,6 +39,16 @@ void GameSrv_RemovePlayer(GameSrv *srv, uint32_t player_id)
     if (player->agent_id != 0) {
         GameSrv_RemoveAgentById(srv, player->agent_id);
     }
+
+    // milestone: the bags' items go with the player (they are loaded again from the database at the next join); kept, every zone
+    // change leaked the character's item ids until the table grew (rh3 launch 1: 16 loads).
+    for (size_t idx = 0; idx < BagModelId_Count; ++idx) {
+        if (player->bags.bags[idx].bag_id != 0) {
+            GameSrv_FreeBagItems(srv, player, &player->bags.bags[idx]);
+        }
+    }
+    GameSrv_RemovePlayerFromParty(srv, player->party_id, player_id); // player->player_id is 0 by now
+    player->party_id = 0;
 
     GameSrv_BroadcastPlayerDestroy(srv, player_id);
 
@@ -55,14 +66,6 @@ GmPlayer* GameSrv_GetPlayer(GameSrv *srv, uint32_t player_id)
     } else {
         return NULL;
     }
-}
-
-void GameSrv_SendHardModeUnlocked(GameSrv *srv, GameConnection *conn)
-{
-    GameSrvMsg *buffer = GameSrv_BuildMsg(srv, GAME_SMSG_HARD_MODE_UNLOCKED);
-    GameSrv_HardModeUnlocked *msg = &buffer->hard_mode_unlocked;
-    msg->hard_mode_unlocked = true;
-    GameConnection_SendMessage(conn, buffer, sizeof(*msg));
 }
 
 void GameSrv_SendPlayerMaxFactions(GameSrv *srv, GameConnection *conn, GmPlayer *player)
@@ -88,7 +91,8 @@ void GameSrv_SendPlayerFactions(GameSrv *srv, GameConnection *conn, GmPlayer *pl
 {
     GameSrvMsg *buffer = GameSrv_BuildMsg(srv, GAME_SMSG_CHARACTER_UPDATE_FACTIONS);
     GameSrv_UpdatePlayerFactions *msg = &buffer->update_player_factions;
-    msg->experience = player->character.experience;
+    const uint32_t *xp = relay_xp_of(srv, player->player_id);
+    msg->experience = xp ? xp[0] : player->character.experience; // milestone r5: live's one in-load 0xE9 has the real xp, level and points; OT's DB is 0
     msg->current_kurzick = player->account.kurzick_points_amount;
     msg->total_earned_kurzick = player->account.kurzick_points_total;
     msg->current_luxon = player->account.luxon_points_amount;
@@ -97,12 +101,12 @@ void GameSrv_SendPlayerFactions(GameSrv *srv, GameConnection *conn, GmPlayer *pl
     msg->total_earned_imperial = player->account.imperial_points_total;
     msg->unk_faction4 = 0;
     msg->unk_faction5 = 0;
-    msg->level = 0;
-    msg->morale = 0;
+    msg->level = xp ? xp[9] : player->character.level; // rev: a level first sent later is silent (ledger 0xE9)
+    msg->morale = relay_own_of(srv, player->player_id, 2); // protocol notes: live sends 100 here; ours is the engine's
     msg->current_balth = player->account.balthazar_points_amount;
     msg->total_earned_balth = player->account.balthazar_points_total;
-    msg->current_skill_points = player->character.skill_points;
-    msg->total_earned_skill_points = player->character.skill_points_total;
+    msg->current_skill_points = xp ? xp[13] : player->character.skill_points;
+    msg->total_earned_skill_points = xp ? xp[14] : player->character.skill_points_total;
     GameConnection_SendMessage(conn, buffer, sizeof(*msg));
 }
 
@@ -122,8 +126,9 @@ void GameSrv_SendAgentAttributePoints(GameSrv *srv, GameConnection *conn, GmPlay
     GameSrvMsg *buffer = GameSrv_BuildMsg(srv, GAME_SMSG_AGENT_UPDATE_ATTRIBUTE_POINTS);
     GameSrv_UpdateAgentAttributePoints *msg = &buffer->update_agent_attribute_points;
     msg->agent_id = player->agent_id;
-    msg->unused_points = 50;
-    msg->used_points = 50;
+    const uint32_t *at = relay_attr_of(srv, player->player_id);
+    msg->unused_points = at ? at[0] : 0; // protocol notes: [player, 0, 0] at level 1; the logic's 0x38 and 0x39 move them from there; milestone r6: a level 2 load has the engine's
+    msg->used_points = at ? at[1] : 0;
 
     GameConnection_SendMessage(conn, buffer, sizeof(*msg));
 }
@@ -183,11 +188,11 @@ void GameSrv_SendPlayerHealthEnergy(GameSrv *srv, GameConnection *conn, GmPlayer
         GameSrv_UpdateAgentIntProperty *msg = &buffer->update_agent_int_property;
         msg->agent_id = player->agent_id;
         msg->prop_id = AgentProperty_Energy;
-        msg->value = 20;
-        GameConnection_SendMessage(conn, buffer, sizeof(*msg));
+        msg->value = relay_own_of(srv, player->player_id, 1); // the engine's (relay_own), each only once it gave one: no constant
+        if (msg->value != 0) GameConnection_SendMessage(conn, buffer, sizeof(*msg));
         msg->prop_id = AgentProperty_Health;
-        msg->value = 100;
-        GameConnection_SendMessage(conn, buffer, sizeof(*msg));
+        msg->value = relay_own_of(srv, player->player_id, 0);
+        if (msg->value != 0) GameConnection_SendMessage(conn, buffer, sizeof(*msg));
         msg->prop_id = AgentProperty_Value64;
         msg->value = 0;
         GameConnection_SendMessage(conn, buffer, sizeof(*msg));
@@ -230,6 +235,22 @@ void GameSrv_SendUnlockedMaps(GameSrv *srv, GameConnection *conn, GmPlayer *play
     msg->unlocked_maps_len = ((uint32_t) bitmap_length(ch->unlocked_maps) / BITS_PER_UINT32);
     memcpy_u32(msg->unlocked_maps_buf, ch->unlocked_maps.bitmap, sizeof(msg->unlocked_maps_buf));
 
+    GameConnection_SendMessage(conn, buffer, sizeof(*msg));
+}
+
+// milestone: the client sizes its world map from these dims and clears them at every load. Without them, M (the world map) fails the map
+// view's width check (width = CARTOGRAPHY_WIDTH * 4) and the client stops. The starting continent, our maps' one: 46 x 37 cells.
+// The width 64 is read from that check (a 256-wide map view); the height 128 is a GUESS (GUESSES.md, the 512-high view by the same rule).
+#define CARTOGRAPHY_WIDTH  64
+#define CARTOGRAPHY_HEIGHT 128
+
+void GameSrv_SendCartographyBegin(GameSrv *srv, GameConnection *conn)
+{
+    GameSrvMsg *buffer = GameSrv_BuildMsg(srv, GAME_SMSG_CARTOGRAPHY_BEGIN);
+    GameSrv_CartographyBegin *msg = &buffer->cartography_begin;
+    msg->width = CARTOGRAPHY_WIDTH;
+    msg->height = CARTOGRAPHY_HEIGHT;
+    msg->length = 0; // no explored bits (0x8A): the map opens fogged
     GameConnection_SendMessage(conn, buffer, sizeof(*msg));
 }
 

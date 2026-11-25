@@ -202,6 +202,12 @@ typedef struct GameSrv_SkillbarUpdate {
     uint8_t  unk1;
 } GameSrv_SkillbarUpdate;
 
+typedef struct GameSrv_UpdateAgentMorale {
+    uint16_t header;
+    uint32_t agent_id;
+    uint32_t morale;
+} GameSrv_UpdateAgentMorale;
+
 typedef struct GameSrv_UpdateAgentIntProperty {
     uint16_t header;
     uint32_t prop_id;
@@ -366,6 +372,13 @@ typedef struct GameSrv_UnlockedMaps {
     uint32_t unlocked_maps_len;
     uint32_t unlocked_maps_buf[32];
 } GameSrv_UnlockedMaps;
+
+typedef struct GameSrv_CartographyBegin {
+    uint16_t header;
+    uint32_t width;  // cells (one bit per 32x32 world-map units), a multiple of 32
+    uint32_t height;
+    uint32_t length; // bytes of explored bits to follow in 0x8A; 0: none, the map opens fogged
+} GameSrv_CartographyBegin;
 
 typedef struct GameSrv_UpdateAgentAttributePoints {
     uint16_t header;
@@ -558,6 +571,13 @@ typedef struct GameSrv_AgentDisplayCape {
     uint8_t  status;
 } GameSrv_AgentDisplayCape;
 
+typedef struct GameSrv_AgentUpdateSpeed {
+    uint16_t header;
+    uint32_t agent_id;
+    float    speed_modifier;
+    uint8_t  type;
+} GameSrv_AgentUpdateSpeed;
+
 typedef struct GameSrv_AgentStopMoving {
     uint16_t header;
     uint32_t agent_id;
@@ -568,6 +588,16 @@ typedef struct GameSrv_LastPosBeforeMoveCanceled {
     Vec2f    pos;
     uint32_t plane;
 } GameSrv_LastPosBeforeMoveCanceled;
+
+// rev demo, F-2: the client's key walk (0x3D, 28 B unpacked): its position and plane lead as in 0x47, then the walk's offset, the
+// world-space vector of its facing times ~767 (rev out-fstairs1: (766.8, 0) walking east, (-67.3, -764.5) after a turn), then the key (1 W, 4 S).
+typedef struct GameSrv_KeyWalk {
+    uint16_t header;
+    Vec2f    pos;
+    uint32_t plane;
+    Vec2f    offset;
+    uint32_t key;
+} GameSrv_KeyWalk;
 
 typedef struct GameSrv_UpdatePlayerPartySize {
     uint16_t header;
@@ -647,6 +677,7 @@ typedef union GameCliMsg {
     GameSrv_ChatMessage                  chat_message;
     GameSrv_MoveToCoord                  move_to_coord;
     GameSrv_LastPosBeforeMoveCanceled    last_pos_before_move_canceled;
+    GameSrv_KeyWalk                      key_walk;
     GameSrv_DropItem                     drop_item;
 } GameCliMsg;
 
@@ -677,6 +708,7 @@ typedef union GameSrvMsg {
     GameSrv_ImperialMax                  imperial_max;
     GameSrv_SkillbarUpdate               skillbar_update;
     GameSrv_UpdateAgentIntProperty       update_agent_int_property;
+    GameSrv_UpdateAgentMorale            update_agent_morale;
     GameSrv_UpdateAgentFloatProperty     update_agent_float_property;
     GameSrv_UpdatePlayerFactions         update_player_factions;
     GameSrv_CreateNamedItem              create_named_item;
@@ -695,6 +727,7 @@ typedef union GameSrvMsg {
     GameSrv_SpawnPoint                   spawn_point;
     GameSrv_InstanceLoaded               instance_loaded;
     GameSrv_UnlockedMaps                 unlocked_maps;
+    GameSrv_CartographyBegin             cartography_begin;
     GameSrv_UpdateAgentAttributePoints   update_agent_attribute_points;
     GameSrv_UpdateAgentAttributes        update_agent_attributes;
     GameSrv_AgentLoadTime                agent_load_time;
@@ -717,6 +750,7 @@ typedef union GameSrvMsg {
     GameSrv_UpdateAgentPostion           update_agent_position;
     GameSrv_MoveAgentToPoint             move_agent_to_point;
     GameSrv_AgentStopMoving              agent_stop_moving;
+    GameSrv_AgentUpdateSpeed             agent_update_speed;
     GameSrv_UpdateAgentRotation          update_agent_rotation;
     GameSrv_AgentDisplayCape             agent_display_cape;
     GameSrv_UpdatePlayerPartySize        update_player_party_size;

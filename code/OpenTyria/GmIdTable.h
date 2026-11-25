@@ -35,9 +35,10 @@ void GmIdFree(GmIdTableBase *table, uint32_t idx, size_t elem_size)
     assert(!header->freed);
     header->freed = true;
 
-    // We always update the index to the next free element. If nothing was
-    // queued, it's 0, which is the correct next index.
-    if ((header->free_next = table->free_tail) == 0) {
+    // The freed element is the queue's new last one: nothing after it. (milestone: it took the old tail's index as its next, a loop back
+    // into ids in use, so once the first 63 were out the 64th was one still held and the assert in GmIdAllocate aborted the server.)
+    header->free_next = 0;
+    if (table->free_tail == 0) {
         // If the queue was empty, we also update the index of the head, that
         // is the next  element to dequeue.
         table->free_head = idx;
@@ -89,10 +90,13 @@ uint32_t GmIdAllocate(GmIdTableBase *table, size_t elem_size)
             abort();
         }
 
-        memset((char *)table->buffer + (table->size * elem_size), 0, table->size);
-        for (uint32_t idx = table->size; idx < new_size - 1; ++idx) {
-            size_t *free_next_ptr = (size_t *)((char *)table->buffer + idx * elem_size);
-            *free_next_ptr = idx + 1;
+        // milestone (rh3 launch 1, the 17th load): the new half is queued as GmIdFree leaves an element, its header's free_next and freed
+        // both; a size_t store of free_next cleared freed, so the first id out of it failed the assert below and the server aborted.
+        memset((char *)table->buffer + (table->size * elem_size), 0, table->size * elem_size);
+        for (uint32_t idx = table->size; idx < new_size; ++idx) {
+            GmIdHeader *next = GmIdTableAt(table, idx, elem_size);
+            next->free_next = idx + 1 < new_size ? idx + 1 : 0;
+            next->freed = true;
         }
 
         table->free_head = table->size;

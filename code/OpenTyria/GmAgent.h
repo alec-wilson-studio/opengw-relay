@@ -34,6 +34,7 @@ typedef struct GmAgent {
     uint32_t      player_team_token;
     size_t        waypoint_idx;
     WaypointArray waypoints;
+    uint32_t      key_by;   // F-7c: his key walk is open, by this player id + 1, 0 when shut (GameSrv_ProcessPlayerMessage): the logic's 0x29s for him are dropped (relay_route)
 } GmAgent;
 typedef GmIdTable(GmAgent) GmAgentArray;
 
@@ -44,8 +45,9 @@ void     GameSrv_RemoveAgentById(GameSrv *srv, uint32_t agent_id);
 GmAgent* GameSrv_GetAgentByPlayerId(GameSrv *srv, uint32_t player_id);
 
 void GameSrv_CancelAgentMovement(GmAgent *agent);
+void GameSrv_PlaceAgent(GmAgent *agent, Vec2f pos, uint16_t plane);
+void GameSrv_WalkAgent(GameSrv *srv, GmAgent *agent, GmPos dest);
 
-void GameSrv_SendAgentHealthEnergy(GameSrv *srv, GameConnection *conn, GmAgent *agent);
 GameSrvMsg* GameSrv_BuildAgentLevelMsg(GameSrv *srv, GmAgent *agent, size_t *size);
 void GameSrv_SendAgentLevel(GameSrv *srv, GameConnection *conn, GmAgent *agent);
 void GameSrv_BroadcastAgentLevel(GameSrv *srv, GmAgent *agent);
@@ -57,7 +59,7 @@ GameSrvMsg* GameSrv_BuildAgentInitialEffectsMsg(GameSrv *srv, GmAgent *agent, si
 void GameSrv_SendAgentInitialEffects(GameSrv *srv, GameConnection *conn, GmAgent *agent);
 void GameSrv_BroadcastAgentInitialEffects(GameSrv *srv, GmAgent *agent);
 void GameSrv_BroadcastUpdateAgentVisualEquipment(GameSrv *srv, GmAgent *agent, GmBagArray *bags);
-void GameSrv_SendUpdateControlledAgent(GameSrv *srv, GameConnection *conn, GmAgent *agent);
+void GameSrv_SendUpdateControlledAgent(GameSrv *srv, GameConnection *conn, uint32_t agent_id);
 void GameSrv_BroadcastAgentPosition(GameSrv *srv, GmAgent *agent);
 void GameSrv_BroadcastWorldSimulationTick(GameSrv *srv, uint32_t delta_ms);
 void GameSrv_BroadcastAgentStopMoving(GameSrv *srv, uint32_t agent_id);
@@ -70,3 +72,4 @@ void GameSrv_WorldTick(GameSrv *srv);
 int GameSrv_HandleMoveToCoord(GameSrv *srv, uint16_t player_id, GameSrv_MoveToCoord *msg);
 int GameSrv_HandleCancelMovement(GameSrv *srv, uint16_t player_id);
 int GameSrv_HandleLastPosOnMoveCanceled(GameSrv *srv, uint16_t player_id, GameSrv_LastPosBeforeMoveCanceled *msg);
+int GameSrv_HandleKeyWalk(GameSrv *srv, uint16_t player_id, GameSrv_KeyWalk *msg);

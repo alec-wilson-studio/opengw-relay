@@ -51,6 +51,191 @@ PathTrapezoid* PathFindTrapezoid(GmPathContext *context, GmPos pos)
     return NULL;
 }
 
+// rev demo: pos if a trapezoid holds it, else the nearest point of any trapezoid, a unit inside. The client stands on
+// trapezoid edges, where the lookup can miss, and clicks on rocks; the logic's walks end on its own nearest spot.
+// Never a trapezoid of no height (yt <= yb, milestone): no way reaches a point on one. On 146 the y -2016 sliver (x 1536..6816)
+// was the nearest to (6101, -2033), a rock between two trapezoids, and a walk from or to there found no way at all.
+GmPos PathNearest(GmPathContext *context, GmPos pos)
+{
+    PathTrapezoid *held = PathFindTrapezoid(context, pos);
+    if (held != NULL && held->yt > held->yb)
+        return pos;
+
+    GmPos best = pos;
+    float best_dist = INFINITY;
+    ArrayPathPlane *planes = &context->static_data.planes;
+    for (size_t p = 0; p < planes->len; ++p) {
+        PathPlane *plane = &array_at(planes, p);
+        for (size_t i = 0; i < plane->trapezoids.len; ++i) {
+            PathTrapezoid *t = &array_at(&plane->trapezoids, i);
+            if (t->yt <= t->yb)
+                continue;
+            float y = pos.y < t->yb ? t->yb : pos.y > t->yt ? t->yt : pos.y;
+            float s = t->yb < t->yt ? (y - t->yb) / (t->yt - t->yb) : 0.f;
+            float l = t->xbl + (t->xtl - t->xbl) * s;
+            float r = t->xbr + (t->xtr - t->xbr) * s;
+            float x = pos.x < l ? l : pos.x > r ? r : pos.x;
+            float dist = (x - pos.x) * (x - pos.x) + (y - pos.y) * (y - pos.y);
+            if (dist < best_dist) {
+                float cx = (t->xbl + t->xbr + t->xtl + t->xtr) / 4 - x, cy = (t->yt + t->yb) / 2 - y; // the corner mean: a leaning sliver holds it
+                float len = sqrtf(cx * cx + cy * cy);
+                float step = 1.f < len ? 1.f / len : 1.f;
+                best_dist = dist;
+                best.x = x + cx * step;
+                best.y = y + cy * step;
+                best.plane = (uint16_t) p;
+            }
+        }
+    }
+    return best;
+}
+
+static bool PathHolds(GmPathContext *context, GmPos pos)
+{
+    PathTrapezoid *t = PathFindTrapezoid(context, pos);
+    return t != NULL && t->yt > t->yb;
+}
+
+// F-2: the straight walk from a held pos toward dest in 8 u steps, to its last point the pathing holds; a step off the walk's plane goes on
+// in a portal neighbour that holds it (a plane seam is no stop). *blocked: the first step no plane held, else the end itself.
+// open (a slide's key, unit): the walk also ends at the first step from which 16 u along it hold, the wall's end (*opened).
+static GmPos PathWalkCut(GmPathContext *context, GmPos pos, Vec2f dest, Vec2f *blocked, const Vec2f *open, bool *opened)
+{
+    ArrayPathPlane *planes = &context->static_data.planes;
+    float dx = dest.x - pos.x, dy = dest.y - pos.y;
+    float len = sqrtf(dx * dx + dy * dy);
+    GmPos last = pos;
+    for (float d = 8.f; d < len + 8.f; d += 8.f) {
+        GmPos q = last;
+        float f = d < len ? d / len : 1.f;
+        q.x = pos.x + dx * f, q.y = pos.y + dy * f;
+        if (!PathHolds(context, q)) {
+            PathPlane *plane = &array_at(planes, last.plane);
+            bool held = false;
+            for (size_t i = 0; i < plane->portals.len && !held; ++i) {
+                q.plane = array_at(&plane->portals, i).neighbor_plane_id;
+                held = PathHolds(context, q);
+            }
+            if (!held) {
+                *blocked = q.v2;
+                return last;
+            }
+        }
+        last = q;
+        Vec2f b;
+        GmPos r = open != NULL ? PathWalkCut(context, q, (Vec2f) {q.x + open->x * 16.f, q.y + open->y * 16.f}, &b, NULL, NULL) : q;
+        // The length walked, not x alone: on a key along y, 16 u moves no x at ~7600, and a step blocked at once returns q (rev, 3d review).
+        if (open != NULL && (r.x - q.x) * (r.x - q.x) + (r.y - q.y) * (r.y - q.y) > 15.5f * 15.5f) {
+            *opened = true;
+            *blocked = (Vec2f) {q.x + open->x * 16.f, q.y + open->y * 16.f};
+            return last;
+        }
+    }
+    *blocked = last.v2;
+    return last;
+}
+
+// F-2: the wall a blocked step crossed: of the trapezoid edges of end's plane the segment end -> step meets, the last one along it (where
+// the walk leaves the pathing). That is end's own trapezoid's side, or past its top or bottom the next row's (rev out-fstairs3: on 146's
+// p0/p24 seam the slide left t5661 through its bottom right beside t5660's slanted side), or a top or bottom edge. *in: the unit normal
+// back inside (not yet unit for a slanted side).
+static void PathWallAt(GmPathContext *context, GmPos end, Vec2f step, Vec2f *side, Vec2f *in)
+{
+    PathPlane *plane = &array_at(&context->static_data.planes, end.plane);
+    float dx = step.x - end.x, dy = step.y - end.y, best = -1.f;
+    *side = (Vec2f) {1.f, 0.f}, *in = (Vec2f) {0.f, dy > 0.f ? -1.f : 1.f};
+    for (size_t i = 0; i < plane->trapezoids.len; ++i) {
+        PathTrapezoid *t = &array_at(&plane->trapezoids, i);
+        if (fmaxf(end.y, step.y) < t->yb - 0.1f || fminf(end.y, step.y) > t->yt + 0.1f)
+            continue;
+        // left, right, bottom, top: from, to, inward normal
+        float e[4][6] = {{t->xbl, t->yb, t->xtl, t->yt, t->yt - t->yb, t->xbl - t->xtl}, {t->xbr, t->yb, t->xtr, t->yt, t->yb - t->yt, t->xtr - t->xbr},
+                         {t->xbl, t->yb, t->xbr, t->yb, 0.f, 1.f}, {t->xtl, t->yt, t->xtr, t->yt, 0.f, -1.f}};
+        for (int k = 0; k < 4; ++k) {
+            float ex = e[k][2] - e[k][0], ey = e[k][3] - e[k][1];
+            float den = dx * ey - dy * ex;
+            if (fabsf(den) < 1e-6f)
+                continue;
+            float ox = e[k][0] - end.x, oy = e[k][1] - end.y;
+            float u = (ox * ey - oy * ex) / den, v = (ox * dy - oy * dx) / den;
+            if (u < -0.1f || u > 1.f || v < -0.01f || v > 1.01f || u <= best)
+                continue;
+            best = u;
+            *side = (Vec2f) {ex, ey}, *in = (Vec2f) {e[k][4], e[k][5]};
+        }
+    }
+}
+
+// F-2: the straight walk from pos toward dest, cut at its last point the pathing holds (8 u steps), as the body stops where the walk is
+// blocked (146's stair head: plane 24 ends at x ~7670 on y 3180, no plane holds the next ~160 u). A plane seam is no stop: a step off the
+// walk's plane goes on in a portal neighbour that holds it. Round 3: a start in no trapezoid is snapped onto the pathing when within 2 u
+// (a body stalled on the stair head's edge is 0.1 u off it: round 2 sent its +767 through the wall, rev out-fstairs1c); further off, the
+// walk stays at the start. Only with no pathing at all (no map) does dest go as it is. *how: the PATH_START_* the start was.
+// A walk blocked at its start slides along the wall it met, one leg (below).
+GmPos PathStraightEnd(GmPathContext *context, GmPos pos, Vec2f dest, int *how)
+{
+    GmPos end = pos;
+    end.v2 = dest;
+    ArrayPathPlane *planes = &context->static_data.planes;
+    if (planes->len == 0) {
+        *how = PATH_START_NO_MAP;
+        return end;
+    }
+    *how = PATH_START_HELD;
+    if (!PathHolds(context, pos)) {
+        GmPos n = PathNearest(context, pos);
+        float ox = n.x - pos.x, oy = n.y - pos.y;
+        if (2.f * 2.f < ox * ox + oy * oy || !PathHolds(context, n)) {
+            *how = PATH_START_OFF;
+            return pos;
+        }
+        *how = PATH_START_SNAPPED;
+        dest.x += n.x - pos.x, dest.y += n.y - pos.y;
+        pos = n;
+    }
+
+    Vec2f blocked;
+    GmPos end_at = PathWalkCut(context, pos, dest, &blocked, NULL, NULL);
+    // Round 4: the answer is ONE leg the client walks straight, as every live dest is (log 7: 594 of 595 on 146): its server layer walks the
+    // dest straight, and a dest the body does not follow (a turn past a wall's end, a second slide, 3c/3d) ran it on through the wall until
+    // the next 0x29 resynced the body onto it (rev out-g2sw-d1: 175 u, 334 u). The next 0x3D (0.5 s) answers the next leg.
+    // Open ahead: the cut at the wall. Blocked at the start: one slide along the side the step crossed, by the key projected on it, to the
+    // wall's end or a bend, at most 100 u (author 11-13: the slide is how the game handles it). The cap is a GUESS from the client's resync
+    // rule (notes 11-13: the server layer is kept while within 100 u of the body's trail; her body slid at ~95 u/s).
+    if (blocked.x == end_at.x && blocked.y == end_at.y)
+        return end_at;
+    float kx = dest.x - pos.x, ky = dest.y - pos.y;
+    float left = sqrtf(kx * kx + ky * ky);
+    if (left > 0.f)
+        kx /= left, ky /= left;
+    float cut = sqrtf((end_at.x - pos.x) * (end_at.x - pos.x) + (end_at.y - pos.y) * (end_at.y - pos.y));
+    if (cut >= 1.f)
+        return end_at;
+    Vec2f side, in; // in: the unit normal into the pathing
+    PathWallAt(context, end_at, blocked, &side, &in);
+    float sl = sqrtf(side.x * side.x + side.y * side.y);
+    float il = sqrtf(in.x * in.x + in.y * in.y);
+    in.x /= il, in.y /= il;
+    float along = (left - cut) * (kx * side.x + ky * side.y) / sl;
+    along = fmaxf(-100.f, fminf(100.f, along));
+    // Where the key points back into the wall (a head-on push, or a corner the wall turns away at) it stands, as the client does.
+    if (fabsf(along) < 1.f)
+        return end_at;
+    // The slide runs 0.5 u inside the side: on the side's own line the point lookup drops about half the points (rev out-fstairs3:
+    // 0 u answers from starts on a slanted side).
+    GmPos from = end_at;
+    from.x += in.x * 0.5f, from.y += in.y * 0.5f;
+    if (!PathHolds(context, from))
+        from = end_at;
+    dest = (Vec2f) {from.x + side.x / sl * along, from.y + side.y / sl * along};
+    bool opened = false;
+    Vec2f key = {kx, ky};
+    GmPos next = PathWalkCut(context, from, dest, &blocked, &key, &opened); // ends at the wall's end (opened) or a bend (blocked)
+    if (fabsf(next.x - end_at.x) < 0.5f && fabsf(next.y - end_at.y) < 0.5f)
+        return end_at;
+    return next;
+}
+
 float PathReciproc(float value)
 {
     static_assert(sizeof(float) == sizeof(uint32_t), "sizeof(float) == sizeof(uint32_t)");

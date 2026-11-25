@@ -36,6 +36,27 @@ GmParty* GameSrv_GetParty(GameSrv *srv, uint16_t party_id)
     return party;
 }
 
+// milestone: a leaving player leaves its party; the party goes with its last player (its arrays too: CreateParty zeroes a reused one).
+void GameSrv_RemovePlayerFromParty(GameSrv *srv, uint16_t party_id, uint32_t player_id)
+{
+    GmParty *party;
+    if (party_id == 0 || (party = GameSrv_GetParty(srv, party_id)) == NULL) {
+        return;
+    }
+    for (size_t idx = 0; idx < party->players.len; ++idx) {
+        if (party->players.ptr[idx].player_id == player_id) {
+            array_remove(&party->players, idx);
+            break;
+        }
+    }
+    if (party->players.len == 0) {
+        array_free(&party->players);
+        array_free(&party->heroes);
+        array_free(&party->henchmans);
+        GameSrv_FastDeleteParty(srv, party->party_id);
+    }
+}
+
 void GmParty_AddPlayer(GmParty *party, uint32_t agent_id, uint16_t player_id)
 {
     GmPartyPlayer *pp = array_push(&party->players, 1);

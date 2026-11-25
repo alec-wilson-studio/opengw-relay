@@ -106,6 +106,7 @@ typedef struct GlobalAccountRegistry {
     uint32_t  current_server_id;
     uint32_t  current_player_id;
     uintptr_t auth_conn_token;
+    Vec2f     arrival; // milestone: a game transfer's arrival, kept until the player's connection is handed to the new instance (taken once)
 } GlobalAccountRegistry;
 
 typedef enum AuthTransferType {

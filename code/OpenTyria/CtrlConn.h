@@ -36,6 +36,7 @@ typedef struct CtrlMsg_TransferConnection {
     bool        reconnection;
     GmUuid      account_id;
     GmUuid      char_id;
+    Vec2f       arrival;   // milestone: the transfer's arrival point, from the account record (0, 0: none, the map's spawnpoint)
 } CtrlMsg_TransferConnection;
 
 typedef struct CtrlMsg_StartPlayerTransfer {
@@ -44,6 +45,7 @@ typedef struct CtrlMsg_StartPlayerTransfer {
     GmUuid     account_id;
     GmUuid     char_id;
     GmDistrict district;
+    Vec2f      arrival;    // milestone: where the logic's portal row lands the player; it travels with the transfer into the new instance
 } CtrlMsg_StartPlayerTransfer;
 
 typedef struct CtrlMsg_CompletePlayerTransfer {
