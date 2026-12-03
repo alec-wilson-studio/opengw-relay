@@ -28,7 +28,8 @@ void GameSrv_BroadcastChatMessageLocal(GameSrv *srv, uint16_t player_id_of_sende
 GameSrvMsg* GameSrv_BuildChatMessageServerMsg(GameSrv *srv, Channel channel, size_t *size);
 void GameSrv_SendChatMessageServer(GameSrv *srv, GameConnection *conn, Channel channel);
 void GameSrv_BroadcastChatMessageServer(GameSrv *srv, Channel channel);
-void GameSrv_SendInvalidCommand(GameSrv *srv, uint16_t player_id);
 int GameSrv_HandleChatCommand(GameSrv *srv, uint16_t player_id, slice_uint16_t msg);
 int GameSrv_HandleLocalMessage(GameSrv *srv, uint16_t player_id, Channel channel, slice_uint16_t msg);
 int GameSrv_HandleChatMessage(GameSrv *srv, uint16_t player_id, GameSrv_ChatMessage *msg);
+int GameSrv_LoadPlayerCommandsFile(const char *path);
+void GameSrv_LoadPlayerCommandsBesideBinary(const char *argv0);
